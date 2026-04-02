@@ -58,7 +58,7 @@ import pymupdf4llm
 import fitz
 import mammoth
 from markdownify import markdownify as html2md
-import tempfile, pathlib, zipfile, io, re, time, shutil
+import tempfile, pathlib, zipfile, io, re, time, shutil, html as _html
 
 # ── Page config ────────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -164,7 +164,7 @@ html, body, [class*="css"] { font-family: var(--font); background: var(--bg); co
 .badge { font-size: 0.58rem; font-weight: 700; letter-spacing: 2px; padding: 0.2rem 0.55rem; border-radius: 2px; text-transform: uppercase; flex-shrink: 0; }
 .ok   { background: rgba(0,204,136,.15); color: var(--green); border: 1px solid var(--green); }
 .warn { background: rgba(240,165,0,.15);  color: var(--yellow); border: 1px solid var(--yellow); }
-.fail { background: var(--red); color: #fff; }
+.fail { background: var(--red); color: #fff; border: 1px solid var(--red); }
 
 /* Issue rows */
 .issue {
@@ -308,40 +308,42 @@ def _is_scanned_page(page) -> bool:
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 def repair_hyphenation(md: str) -> tuple[str, int]:
-    """Rejoin words broken by end-of-line hyphenation (e.g. geo-\\nlogia -> geologia)."""
-    fixed, count = re.subn(r'(\w)-\n(\w)', r'\1\2\n', md)
+    """Rejoin words broken by end-of-line hyphenation (e.g. geo-\\nlogia -> geologia).
+    Only matches lowercase letters to avoid breaking URLs, filenames, or chemical formulas."""
+    fixed, count = re.subn(r'(?<![/:.])([a-z]{2,})-\n([a-z]{2,})', r'\1\2\n', md)
     return fixed, count
 
 
 def extract_metadata(pdf_bytes: bytes) -> dict:
     """Extract PDF metadata + heuristic title from first page font sizes."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    meta = doc.metadata or {}
-    result = {
-        "title": meta.get("title", ""),
-        "author": meta.get("author", ""),
-        "subject": meta.get("subject", ""),
-        "creator": meta.get("creator", ""),
-        "creation_date": meta.get("creationDate", ""),
-        "page_count": len(doc),
-        "dois": [],
-    }
-    # Heuristic title from largest font on first page
-    if not result["title"] and len(doc) > 0:
-        blocks = doc[0].get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
-        best_size = 0
-        best_text = ""
-        for b in blocks:
-            if b.get("type") != 0:
-                continue
-            for line in b.get("lines", []):
-                for span in line.get("spans", []):
-                    if span["size"] > best_size and len(span["text"].strip()) > 5:
-                        best_size = span["size"]
-                        best_text = span["text"].strip()
-        if best_text:
-            result["title_heuristic"] = best_text
-    doc.close()
+    try:
+        meta = doc.metadata or {}
+        result = {
+            "title": meta.get("title", ""),
+            "author": meta.get("author", ""),
+            "subject": meta.get("subject", ""),
+            "creator": meta.get("creator", ""),
+            "creation_date": meta.get("creationDate", ""),
+            "page_count": len(doc),
+        }
+        # Heuristic title from largest font on first page
+        if not result["title"] and len(doc) > 0:
+            blocks = doc[0].get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+            best_size = 0
+            best_text = ""
+            for b in blocks:
+                if b.get("type") != 0:
+                    continue
+                for line in b.get("lines", []):
+                    for span in line.get("spans", []):
+                        if span["size"] > best_size and len(span["text"].strip()) > 5:
+                            best_size = span["size"]
+                            best_text = span["text"].strip()
+            if best_text:
+                result["title_heuristic"] = best_text
+    finally:
+        doc.close()
     return result
 
 
@@ -351,7 +353,7 @@ def detect_bibliography(md: str) -> tuple[str, bool]:
     so RAG chunkers can deprioritize it.
     """
     bib_re = re.compile(
-        r'^(#{1,3}\s*(?:references|bibliography|bibliografia|referências|literatur|cited))',
+        r'^(#{1,4}\s*(?:references|bibliography|bibliografia|referências|literaturverzeichnis|works\s+cited)\s*$)',
         re.IGNORECASE | re.MULTILINE,
     )
     m = bib_re.search(md)
@@ -548,12 +550,14 @@ def protect_tables(md: str) -> str:
         if re.match(r'\s*\*\*Table\s+\d+[.:]\*\*', line):
             result.append(line)
             i += 1
-            # Skip blank lines between caption and table start
+            # Collect non-table lines between caption and table, skip only blanks
             while i < len(lines) and lines[i].strip() == "":
                 i += 1
             # If next non-blank line is a table row, add single blank line
             if i < len(lines) and lines[i].strip().startswith("|"):
                 result.append("")
+                continue
+            # Otherwise, non-table content follows — don't skip it
             continue
 
         # Detect end of a table block: line is |..., next line is not |...
@@ -923,15 +927,15 @@ def chunk_document(md: str, chunk_tokens: int = 1000, overlap_tokens: int = 200)
 
         # Prefer splitting BEFORE headings (natural section boundary)
         if is_heading and buf.strip() and len(buf) > overlap_chars:
+            overlap_text = buf[-overlap_chars:]
             _emit()
-            overlap_text = buf[-overlap_chars:] if len(buf) > overlap_chars else buf
             buf = overlap_text
             buf_start = char_cursor - len(overlap_text)
 
         # Would this block overflow the chunk?
         if len(buf) + len(block) > chunk_chars and buf.strip():
+            overlap_text = buf[-overlap_chars:]
             _emit()
-            overlap_text = buf[-overlap_chars:] if len(buf) > overlap_chars else buf
             buf = overlap_text
             buf_start = char_cursor - len(overlap_text)
 
@@ -1060,7 +1064,7 @@ with _col_opt1:
 
 if not uploaded:
     st.markdown("""
-<div style="padding:2rem; text-align:center; font-size:0.72rem; color:#1e2d3d; letter-spacing:3px; text-transform:uppercase;">
+<div style="padding:2rem; text-align:center; font-size:0.72rem; color:#5a7080; letter-spacing:3px; text-transform:uppercase;">
     Nenhum ficheiro seleccionado
 </div>
 """, unsafe_allow_html=True)
@@ -1068,24 +1072,28 @@ if not uploaded:
 
 
 # ── Convert new files ──────────────────────────────────────────────────────────
-new = [f for f in uploaded if f.name not in st.session_state.cache]
+def _cache_key(name: str, size: int, strategy: str) -> str:
+    return f"{name}|{size}|{strategy}"
+
+new = [f for f in uploaded if _cache_key(f.name, f.size, table_strategy) not in st.session_state.cache]
 if new:
     bar = st.progress(0, text="A converter...")
     for i, f in enumerate(new):
         bar.progress(i / len(new), text=f"A converter: {f.name}")
+        ckey = _cache_key(f.name, f.size, table_strategy)
         try:
             raw = f.read()
             if f.name.lower().endswith(".docx"):
                 md, clean_stats, metadata = convert_docx(raw)
             else:
                 md, clean_stats, metadata = convert_pdf(raw, table_strategy=table_strategy)
-            st.session_state.cache[f.name] = {
+            st.session_state.cache[ckey] = {
                 "stem": pathlib.Path(f.name).stem, "md": md,
                 "qc": quality_check(md), "clean": clean_stats,
                 "meta": metadata, "error": None,
             }
         except Exception as e:
-            st.session_state.cache[f.name] = {
+            st.session_state.cache[ckey] = {
                 "stem": pathlib.Path(f.name).stem, "md": "",
                 "qc": None, "clean": None, "meta": None, "error": str(e),
             }
@@ -1093,8 +1101,13 @@ if new:
     time.sleep(0.35)
     bar.empty()
 
-active = {k: v for k, v in st.session_state.cache.items()
-          if k in {f.name for f in uploaded}}
+_active_keys = {_cache_key(f.name, f.size, table_strategy) for f in uploaded}
+active = {k: v for k, v in st.session_state.cache.items() if k in _active_keys}
+
+# Prune stale cache entries
+for stale_key in list(st.session_state.cache.keys()):
+    if stale_key not in _active_keys:
+        del st.session_state.cache[stale_key]
 
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
@@ -1140,7 +1153,7 @@ if len(good) > 1:
     with col_z:
         st.markdown("<div style='padding:0 2rem;'>", unsafe_allow_html=True)
         st.download_button(
-            label=f"DOWNLOAD ZIP  ({len(good)} ficheiros)",
+            label=f"DESCARREGAR ZIP  ({len(good)} ficheiros)",
             data=build_zip(good),
             file_name="panafgeo_markdown.zip",
             mime="application/zip",
@@ -1220,19 +1233,20 @@ for fname, r in active.items():
     if meta:
         title = meta.get("title") or meta.get("title_heuristic", "")
         if title:
-            meta_info += f"<b>{title[:80]}</b>"
+            meta_info += f"<b>{_html.escape(title[:80])}</b>"
         if meta.get("author"):
             if meta_info:
                 meta_info += " &middot; "
-            meta_info += meta["author"][:60]
+            meta_info += _html.escape(meta["author"][:60])
         if meta.get("page_count"):
             if meta_info:
                 meta_info += " &middot; "
             meta_info += f"{meta['page_count']} pags"
 
+    _safe_fname = _html.escape(fname)
     st.markdown(f"""
 <div class="frow">
-    <span class="frow-name">{fname}</span>
+    <span class="frow-name">{_safe_fname}</span>
     <div class="frow-stats">
         <div class="fstat"><div class="fstat-l">Palavras</div><div class="fstat-v">{wdisp}</div></div>
         <div class="fstat"><div class="fstat-l">Tabelas</div><div class="fstat-v">{tdisp}</div></div>
@@ -1255,7 +1269,7 @@ for fname, r in active.items():
 </div>""", unsafe_allow_html=True)
 
     if r["error"]:
-        st.markdown(f"<div class='issue f'>&#10005; Erro: {r['error']}</div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='issue f'>&#10005; Erro: {_html.escape(str(r['error']))}</div>", unsafe_allow_html=True)
         continue
 
     if qc and qc["issues"]:
@@ -1268,7 +1282,7 @@ for fname, r in active.items():
     with col_btn:
         st.markdown("<div style='padding:0.4rem 2rem 0 2rem;'>", unsafe_allow_html=True)
         st.download_button(
-            label=f"DOWNLOAD  {r['stem']}.md",
+            label=f"DESCARREGAR  {r['stem']}.md",
             data=r["md"].encode("utf-8"),
             file_name=r["stem"] + ".md",
             mime="text/markdown",
@@ -1282,10 +1296,10 @@ for fname, r in active.items():
     {len(r['md']):,} caracteres &middot; Pronto para AnythingLLM workspace
 </div>""", unsafe_allow_html=True)
 
-    with st.expander("PREVIEW MARKDOWN", expanded=False):
+    with st.expander("PRE-VISUALIZAR MARKDOWN", expanded=False):
         st.code(r["md"][:3000], language="markdown")
         if len(r["md"]) > 3000:
-            st.caption(f"... mais {len(r['md'])-3000:,} caracteres nao mostrados")
+            st.caption(f"... mais {len(r['md'])-3000:,} caracteres (incluidos no ficheiro descarregado)")
 
     # ── Chunk preview ──────────────────────────────────────────────────────────
     chunks = chunk_document(r["md"])
@@ -1297,10 +1311,10 @@ for fname, r in active.items():
         "<span class='badge ok'>SEM CORTES CRITICOS</span>"
     )
 
-    with st.expander(f"CHUNKS RAG  --  AnythingLLM  (1000 tok / 200 overlap)", expanded=False):
+    with st.expander(f"BLOCOS RAG  --  AnythingLLM  (1000 tokens / 200 sobreposicao)", expanded=False):
         st.markdown(f"""
 <div class="chunk-summary">
-    <span><b>{len(chunks)}</b> chunks</span>
+    <span><b>{len(chunks)}</b> blocos</span>
     <span>tok. medio: <b>{sum(c['tok_est'] for c in chunks)//max(len(chunks),1)}</b></span>
     <span>tok. total est.: <b>{sum(c['tok_est'] for c in chunks):,}</b></span>
     <span><b>{n_with_ctx}</b>/{len(chunks)} com contexto de seccao</span>
@@ -1310,19 +1324,19 @@ for fname, r in active.items():
 
         st.markdown("""
 <div style="padding:0.4rem 2rem; font-size:0.68rem; color:#5a7080; letter-spacing:1px; border-bottom:1px solid #1e2d3d;">
-    DICA MODELO 3B: No AnythingLLM, usar <b style="color:#f0a500;">500 tokens por chunk</b> e
-    <b style="color:#f0a500;">100 de overlap</b> para modelos pequenos (phi3.5, llama 3.2 3B).
-    Chunks menores = respostas mais focadas e rapidas.<br>
+    DICA MODELO 3B: No AnythingLLM, usar <b style="color:#f0a500;">500 tokens por bloco</b> e
+    <b style="color:#f0a500;">100 de sobreposicao</b> para modelos pequenos (phi4-mini, llama 3.2 3B).
+    Blocos menores = respostas mais focadas e rapidas.<br>
     SEPARADOR: Este ficheiro contem marcadores <b style="color:#00e5cc;">---</b> nos pontos de corte optimos.
-    No AnythingLLM, configurar o separador de chunks para <b style="color:#00e5cc;">---</b> para resultados ideais.
+    No AnythingLLM, configurar o separador de blocos para <b style="color:#00e5cc;">---</b> para resultados ideais.
 </div>
 """, unsafe_allow_html=True)
 
         if n_warn_chunks:
             st.markdown("""
 <div class="issue w" style="margin:0 0 0.5rem 0;">
-    &#9650;&nbsp; Chunks marcados abaixo podem causar respostas incompletas do LLM.
-    Uma query sobre uma coordenada ou tabela cortada pode devolver apenas metade da informacao.
+    &#9650;&nbsp; Blocos marcados abaixo podem causar respostas incompletas do LLM.
+    Uma pergunta sobre uma coordenada ou tabela cortada pode devolver apenas metade da informacao.
     Considere ajustar os separadores no documento fonte ou reformatar as tabelas afectadas.
 </div>
 """, unsafe_allow_html=True)
@@ -1346,7 +1360,7 @@ for fname, r in active.items():
             cards_html += f"""
 <div class="chunk-card {card_cls}">
     <div class="chunk-head">
-        <span class="chunk-num">CHUNK {i+1:02d}</span>
+        <span class="chunk-num">BLOCO {i+1:02d}</span>
         <span class="chunk-tok">~{chunk['tok_est']} tokens</span>
         <div class="chunk-warn">{warn_badges}</div>
     </div>
@@ -1362,7 +1376,7 @@ for fname, r in active.items():
                 for w in chunk["warnings"]:
                     st.markdown(
                         f"<div class='issue {'f' if 'TABELA' in w else 'w'}'>"
-                        f"Chunk {i+1:02d} &mdash; {w}</div>",
+                        f"Bloco {i+1:02d} &mdash; {_html.escape(w)}</div>",
                         unsafe_allow_html=True,
                     )
 
