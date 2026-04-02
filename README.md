@@ -1,5 +1,11 @@
 # pdf2md
 
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Streamlit](https://img.shields.io/badge/streamlit-UI-ff4b4b.svg)](https://streamlit.io)
+[![Offline](https://img.shields.io/badge/offline-ready-orange.svg)](#)
+[![OCR](https://img.shields.io/badge/OCR-Tesseract-blueviolet.svg)](https://github.com/tesseract-ocr/tesseract)
+
 PDF to Markdown converter optimised for scientific and geological documents. Designed for offline LLM workflows with RAG (Retrieval Augmented Generation).
 
 Single Python file. Self-contained. Auto-installs its own dependencies on first run.
