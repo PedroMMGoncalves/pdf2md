@@ -1061,7 +1061,8 @@ with _col_opt1:
         format_func=lambda k: _strategy_labels[k],
         index=0,
         help="Controla como o conversor detecta tabelas no PDF. "
-             "Usar 'Flexivel' se tabelas aparecem mal formatadas.",
+             "Usar 'Flexivel' se tabelas aparecem mal formatadas. "
+             "Esta opcao nao afecta ficheiros DOCX.",
     )
 
 if not uploaded:
@@ -1093,7 +1094,7 @@ if new:
         except Exception as e:
             st.session_state.cache[f.name] = {
                 "stem": pathlib.Path(f.name).stem, "md": "",
-                "qc": None, "clean": None, "error": str(e),
+                "qc": None, "clean": None, "meta": None, "error": str(e),
             }
     bar.progress(1.0, text="Concluido")
     time.sleep(0.35)
@@ -1221,7 +1222,7 @@ for fname, r in active.items():
             clean_info += f"{len(cs['dois'])} DOI(s) encontrado(s)"
 
     # Metadata line
-    meta = r.get("meta", {})
+    meta = r.get("meta") or {}
     meta_info = ""
     if meta:
         title = meta.get("title") or meta.get("title_heuristic", "")
