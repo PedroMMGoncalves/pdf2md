@@ -480,7 +480,7 @@ def inject_table_context(md: str) -> tuple[str, int]:
         if m:
             num = m.group(1)
             desc = m.group(2).rstrip('.').strip()
-            pending_title = f"<!-- context: Table {num} {desc} -->"
+            pending_title = f"[Table {num}: {desc}]"
 
         if pending_title and line.strip().startswith("|"):
             result.append(pending_title)
@@ -500,11 +500,11 @@ def propagate_headings(md: str) -> tuple[str, int]:
     A 3B model receiving a chunk like:
         "The drilling reached 12.5m depth..."
     has no idea which borehole this refers to. After propagation:
-        "<!-- section: 3. Field methods > 3.2 Borehole C-1 -->
+        "[Section: 3. Field methods > 3.2 Borehole C-1]
          The drilling reached 12.5m depth..."
 
-    The comment is invisible when rendered but included in embeddings and
-    visible to the LLM, dramatically improving retrieval + comprehension.
+    The bracketed text is visible to both the embedder and the LLM,
+    dramatically improving retrieval + comprehension.
 
     Returns (modified_md, injections_count).
     """
@@ -540,7 +540,7 @@ def propagate_headings(md: str) -> tuple[str, int]:
                 headings[k] for k in sorted(headings)
             )
             result.append(line)
-            result.append(f"<!-- section: {breadcrumb} -->")
+            result.append(f"[Section: {breadcrumb}]")
             chars_since = 0
             injections += 1
         else:
@@ -626,8 +626,8 @@ def insert_chunk_markers(md: str, target_tokens: int = 500) -> tuple[str, int]:
         is_heading = bool(HEADING_RE.match(line))
         is_table   = stripped.startswith("|")
         is_blank   = stripped == ""
-        is_context = stripped.startswith("<!-- context:")
-        is_section = stripped.startswith("<!-- section:")
+        is_context = stripped.startswith("[Table ")
+        is_section = stripped.startswith("[Section:")
 
         # Track table state
         if is_table or is_context:
@@ -863,11 +863,11 @@ def chunk_document(md: str, chunk_tokens: int = 1000, overlap_tokens: int = 200)
             continue
 
         # Table block: collect all contiguous | lines (+ preceding context comment)
-        if line.strip().startswith("|") or line.strip().startswith("<!-- context:"):
+        if line.strip().startswith("|") or line.strip().startswith("[Table "):
             table_block = ""
             while i < len(lines) and (
                 lines[i].strip().startswith("|")
-                or lines[i].strip().startswith("<!-- context:")
+                or lines[i].strip().startswith("[Table ")
                 or lines[i].strip().startswith("|---")
                 or lines[i].strip() == ""
             ):
@@ -877,7 +877,7 @@ def chunk_document(md: str, chunk_tokens: int = 1000, overlap_tokens: int = 200)
                 if (lines[i - 1].strip() == ""
                         and i < len(lines)
                         and not lines[i].strip().startswith("|")
-                        and not lines[i].strip().startswith("<!-- context:")):
+                        and not lines[i].strip().startswith("[Table ")):
                     break
             blocks.append(table_block)
             continue
@@ -908,9 +908,9 @@ def chunk_document(md: str, chunk_tokens: int = 1000, overlap_tokens: int = 200)
     def _heading_breadcrumb() -> str:
         if not headings:
             return ""
-        return "<!-- section: " + " > ".join(
+        return "[Section: " + " > ".join(
             headings[k] for k in sorted(headings)
-        ) + " -->\n"
+        ) + "]\n"
 
     def _emit():
         nonlocal buf, buf_start, buf_has_heading
@@ -1325,7 +1325,7 @@ for fname, r in active.items():
     # ── Chunk preview ──────────────────────────────────────────────────────────
     chunks = chunk_document(r["md"])
     n_warn_chunks = sum(1 for c in chunks if c["warnings"])
-    n_with_ctx = sum(1 for c in chunks if "<!-- section:" in c["text"])
+    n_with_ctx = sum(1 for c in chunks if "[Section:" in c["text"])
     warn_label = (
         f"<span class='badge fail'>{n_warn_chunks} AVISOS DE CORTE</span>"
         if n_warn_chunks else
