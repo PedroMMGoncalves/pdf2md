@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PDF to Markdown Converter -- Self-contained, single file
+PDF/DOCX to Markdown Converter -- Self-contained, single file
 PanAfGeo+ Training Tool | LNEG / 41 Norte
 
 USAGE:  python pdf2md.py   (or double-click START.bat on Windows)
@@ -16,6 +16,8 @@ DEPS = {
     "streamlit":   "streamlit>=1.32",
     "pymupdf4llm": "pymupdf4llm>=0.0.17",
     "pymupdf":     "pymupdf>=1.24",
+    "mammoth":     "mammoth>=1.6",
+    "markdownify": "markdownify>=0.11",
 }
 
 def _ensure_deps():
@@ -54,11 +56,13 @@ if __name__ == "__main__" and not _in_streamlit():
 import streamlit as st
 import pymupdf4llm
 import fitz
+import mammoth
+from markdownify import markdownify as html2md
 import tempfile, pathlib, zipfile, io, re, time, shutil
 
 # ── Page config ────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="PDF to MD | PanAfGeo+",
+    page_title="pdf2md | PanAfGeo+",
     page_icon="🪨",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -719,6 +723,49 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     return md, clean_stats, metadata
 
 
+def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
+    """Convert DOCX to Markdown via mammoth (DOCX->HTML) + markdownify (HTML->MD),
+    then run through the same cleaning pipeline as PDFs."""
+    result = mammoth.convert_to_html(io.BytesIO(docx_bytes))
+    html = result.value
+    md = html2md(html, heading_style="ATX", strip=["img"])
+
+    # --- Hyphenation repair ---
+    md, hyphens_fixed = repair_hyphenation(md)
+
+    # --- Standard cleaning pipeline ---
+    md, clean_stats = clean_markdown(md)
+    md = protect_tables(md)
+    md, tables_annotated = inject_table_context(md)
+    md, headings_injected = propagate_headings(md)
+
+    # --- Bibliography detection ---
+    md, has_bibliography = detect_bibliography(md)
+
+    md, chunk_markers = insert_chunk_markers(md)
+    clean_stats["tables_annotated"] = tables_annotated
+    clean_stats["headings_injected"] = headings_injected
+    clean_stats["chunk_markers"] = chunk_markers
+    clean_stats["ocr_pages"] = 0
+    clean_stats["total_pages"] = 0
+    clean_stats["hyphens_fixed"] = hyphens_fixed
+    clean_stats["has_bibliography"] = has_bibliography
+
+    # --- Basic metadata from mammoth messages ---
+    dois = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', md)))
+    clean_stats["dois"] = dois
+    metadata = {
+        "title": "", "author": "", "subject": "", "creator": "",
+        "creation_date": "", "page_count": 0, "dois": dois,
+    }
+    # Heuristic title: first heading in the markdown
+    title_m = re.search(r'^#\s+(.+)', md, re.MULTILINE)
+    if title_m:
+        metadata["title_heuristic"] = title_m.group(1).strip()
+
+    return md, clean_stats, metadata
+
+
 def quality_check(md: str) -> dict:
     """
     Heuristic quality assessment with OCR-aware diagnostics.
@@ -954,7 +1001,7 @@ st.markdown(f"""
         <div class="topbar-bar"></div>
         <div>
             <div class="topbar-sub">PanAfGeo+</div>
-            <div class="topbar-title">PDF &rarr; Markdown Converter</div>
+            <div class="topbar-title">PDF/DOCX &rarr; Markdown Converter</div>
         </div>
     </div>
     <div class="topbar-meta">
@@ -978,8 +1025,8 @@ st.markdown("""
 col_up, col_info = st.columns([3, 1])
 with col_up:
     uploaded = st.file_uploader(
-        "Seleccionar PDFs",
-        type=["pdf"],
+        "Seleccionar PDFs / DOCX",
+        type=["pdf", "docx"],
         accept_multiple_files=True,
     )
 with col_info:
@@ -1033,7 +1080,11 @@ if new:
     for i, f in enumerate(new):
         bar.progress(i / len(new), text=f"A converter: {f.name}")
         try:
-            md, clean_stats, metadata = convert_pdf(f.read(), table_strategy=table_strategy)
+            raw = f.read()
+            if f.name.lower().endswith(".docx"):
+                md, clean_stats, metadata = convert_docx(raw)
+            else:
+                md, clean_stats, metadata = convert_pdf(raw, table_strategy=table_strategy)
             st.session_state.cache[f.name] = {
                 "stem": pathlib.Path(f.name).stem, "md": md,
                 "qc": quality_check(md), "clean": clean_stats,
