@@ -577,7 +577,7 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                 row_labels.append("")
 
                         for ei, entity in enumerate(entity_names):
-                            props = []
+                            sentences = []
                             for ri, row in enumerate(data_rows):
                                 if not row or not row_labels[ri]:
                                     continue
@@ -585,10 +585,14 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                 if vi < len(row):
                                     val = BOLD_RE.sub(r'\1', row[vi]).strip()
                                     if val not in SKIP_VALUES:
-                                        props.append(f"{row_labels[ri]} {val}")
-                            if props:
+                                        # Natural language with entity repetition
+                                        sentences.append(
+                                            f"The {row_labels[ri].rstrip('.')} "
+                                            f"of {entity} is {val}."
+                                        )
+                            if sentences:
                                 result.append("")
-                                result.append(f"{entity}: {'. '.join(props)}.")
+                                result.append(" ".join(sentences))
                                 result.append("")
                         tables_linearized += 1
                     else:
