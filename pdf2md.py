@@ -584,6 +584,24 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                     result.append("")
                                     result.append(" ".join(sentences))
                                     result.append("")
+                            # Add comparison paragraphs (one per property)
+                            for ri, row in enumerate(data_rows):
+                                if not row or not row_labels[ri]:
+                                    continue
+                                pairs = []
+                                for ei, entity in enumerate(entity_names):
+                                    vi = ei + 1
+                                    if vi < len(row):
+                                        val = BOLD_RE.sub(r'\1', row[vi]).strip()
+                                        if val not in SKIP_VALUES:
+                                            pairs.append(f"{entity}={val}")
+                                if len(pairs) > 1:
+                                    result.append("")
+                                    result.append(
+                                        f"Comparison of {row_labels[ri].rstrip('.')}: "
+                                        f"{', '.join(pairs)}."
+                                    )
+                                    result.append("")
                         else:
                             # Standard: row-centric (one paragraph per row)
                             for row in data_rows:
@@ -602,12 +620,36 @@ def linearize_tables(md: str) -> tuple[str, int]:
                         tables_linearized += 1
 
                     elif n_rows <= DESCRIPTIVE_MAX:
-                        # === DESCRIPTIVE TABLE: summary only ===
+                        # === DESCRIPTIVE TABLE: smart summary ===
                         clean_headers = [h for h in headers if h.strip()]
-                        summary = (
-                            f"This table contains {n_rows} rows with columns: "
-                            f"{', '.join(clean_headers[:6])}."
-                        )
+                        # Detect categorical columns (unique_vals/rows < 0.5)
+                        col_summaries = []
+                        DATE_RE = re.compile(r'\d{1,2}[\./]\d{1,2}[\./]\d{2,4}')
+                        for ci, header in enumerate(clean_headers):
+                            col_vals = []
+                            for row in data_rows:
+                                if ci < len(row):
+                                    v = BOLD_RE.sub(r'\1', row[ci]).strip()
+                                    if v and v not in SKIP_VALUES:
+                                        col_vals.append(v)
+                            if not col_vals:
+                                continue
+                            unique = list(dict.fromkeys(col_vals))
+                            ratio = len(unique) / max(len(col_vals), 1)
+                            # Check if date column
+                            dates = [v for v in col_vals if DATE_RE.search(v)]
+                            if len(dates) > len(col_vals) * 0.5:
+                                col_summaries.append(
+                                    f"{header} ranges from {dates[0]} to {dates[-1]}"
+                                )
+                            elif ratio < 0.5 and len(unique) <= 10:
+                                col_summaries.append(
+                                    f"{header}: {', '.join(unique)}"
+                                )
+                        summary = f"This table contains {n_rows} rows"
+                        if col_summaries:
+                            summary += ". " + ". ".join(col_summaries)
+                        summary += "."
                         result.append("")
                         result.append(summary)
                         result.append("")
