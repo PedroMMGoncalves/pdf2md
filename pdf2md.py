@@ -494,23 +494,24 @@ def inject_table_context(md: str) -> tuple[str, int]:
 
 def linearize_tables(md: str) -> tuple[str, int]:
     """
-    Convert Markdown tables into natural-language text that embedding models
-    can index effectively. Tables are bidimensional but embeddings are linear;
-    a cell value like '29.2' means nothing without knowing it belongs to column
-    'C-2' and row 'Bottom water salinity'. This function generates a text
-    paragraph before each table that explicitly links every value to its
-    row and column labels.
+    Convert Markdown tables into natural-language text for RAG retrieval.
 
-    Tables with >30 data rows are skipped (too large, e.g. sample lists).
-    The original table is preserved; linearized text is prepended.
+    Three-tier strategy based on table classification:
+    - SUMMARY tables (<10 data rows): full entity-centric linearization
+      in natural language for maximum embedding similarity
+    - DESCRIPTIVE tables (10-30 rows): short NL summary of column headers
+      and row count only, to avoid flooding the vector database
+    - LARGE tables (>30 rows) and TOC tables: skipped entirely
 
+    The original table is always preserved; linearized text is prepended.
     Returns (modified_md, tables_linearized).
     """
     PIPE_RE = re.compile(r'^\s*\|')
     SEP_RE = re.compile(r'^[\s|:-]+$')
     BOLD_RE = re.compile(r'\*\*(.+?)\*\*')
     SKIP_VALUES = {'', '-', '—', '–'}
-    MAX_DATA_ROWS = 30
+    SUMMARY_MAX = 10
+    DESCRIPTIVE_MAX = 30
 
     lines = md.splitlines()
     result = []
@@ -530,8 +531,6 @@ def linearize_tables(md: str) -> tuple[str, int]:
             # Parse table: need at least header + separator + 1 data row
             if len(table_lines) >= 3 and SEP_RE.match(table_lines[1]):
                 raw_headers = [c.strip() for c in table_lines[0].split('|')]
-                # Remove leading/trailing empty strings from split, but preserve
-                # internal empty cells (they indicate transposed table layout)
                 if raw_headers and raw_headers[0] == '':
                     raw_headers = raw_headers[1:]
                 if raw_headers and raw_headers[-1] == '':
@@ -541,100 +540,78 @@ def linearize_tables(md: str) -> tuple[str, int]:
                 data_rows = []
                 for tl in table_lines[2:]:
                     cells = [c.strip() for c in tl.split('|')]
-                    # Strip leading/trailing empty strings from pipe split
-                    # Remove empty strings from split edges
                     if cells and cells[0] == '':
                         cells = cells[1:]
                     if cells and cells[-1] == '':
                         cells = cells[:-1]
                     data_rows.append(cells)
 
-                # Skip large tables (sample lists etc.)
-                if len(data_rows) <= MAX_DATA_ROWS and len(headers) >= 2:
-                    # Determine if first column is empty header (Table 7 style)
-                    # where columns are entity names (C-1, C-2...) and rows are properties.
-                    # Only truly empty first header triggers transposed mode.
-                    first_header_empty = headers[0].strip() == ''
+                n_rows = len(data_rows)
+                first_header_empty = headers[0].strip() == '' if headers else False
 
-                    # Skip table-of-contents tables (>50% cells contain ellipsis)
-                    all_cells = [c for row in data_rows for c in row]
-                    ellipsis_count = sum(1 for c in all_cells if '\u2026' in c or '...' in c)
-                    if all_cells and ellipsis_count > len(all_cells) * 0.3:
-                        for tl in table_lines:
-                            result.append(tl)
-                        i += 0  # already incremented
-                        continue
+                # Skip TOC tables (>30% ellipsis)
+                all_cells = [c for row in data_rows for c in row]
+                ellipsis_count = sum(1 for c in all_cells if '\u2026' in c or '...' in c)
+                is_toc = all_cells and ellipsis_count > len(all_cells) * 0.3
 
-                    if first_header_empty and len(headers) > 2:
-                        # Transposed table: entity-centric linearization
-                        # One paragraph per entity (column) with all its properties
-                        entity_names = headers[1:]
-                        row_labels = []
-                        for row in data_rows:
-                            if row:
-                                row_labels.append(BOLD_RE.sub(r'\1', row[0]).strip())
-                            else:
-                                row_labels.append("")
+                if not is_toc and n_rows >= 1 and len(headers) >= 2:
 
-                        for ei, entity in enumerate(entity_names):
-                            sentences = []
-                            for ri, row in enumerate(data_rows):
-                                if not row or not row_labels[ri]:
+                    if n_rows <= SUMMARY_MAX:
+                        # === SUMMARY TABLE: full linearization ===
+                        if first_header_empty and len(headers) > 2:
+                            # Transposed: entity-centric (one paragraph per column)
+                            entity_names = headers[1:]
+                            row_labels = []
+                            for row in data_rows:
+                                if row:
+                                    row_labels.append(BOLD_RE.sub(r'\1', row[0]).strip())
+                                else:
+                                    row_labels.append("")
+                            for ei, entity in enumerate(entity_names):
+                                sentences = []
+                                for ri, row in enumerate(data_rows):
+                                    if not row or not row_labels[ri]:
+                                        continue
+                                    vi = ei + 1
+                                    if vi < len(row):
+                                        val = BOLD_RE.sub(r'\1', row[vi]).strip()
+                                        if val not in SKIP_VALUES:
+                                            sentences.append(
+                                                f"The {row_labels[ri].rstrip('.')} "
+                                                f"of {entity} is {val}."
+                                            )
+                                if sentences:
+                                    result.append("")
+                                    result.append(" ".join(sentences))
+                                    result.append("")
+                        else:
+                            # Standard: row-centric (one paragraph per row)
+                            for row in data_rows:
+                                if not row:
                                     continue
-                                vi = ei + 1
-                                if vi < len(row):
-                                    val = BOLD_RE.sub(r'\1', row[vi]).strip()
-                                    if val not in SKIP_VALUES:
-                                        # Natural language with entity repetition
-                                        sentences.append(
-                                            f"The {row_labels[ri].rstrip('.')} "
-                                            f"of {entity} is {val}."
-                                        )
-                            if sentences:
-                                result.append("")
-                                result.append(" ".join(sentences))
-                                result.append("")
+                                pairs = []
+                                for ci, header in enumerate(headers):
+                                    if ci < len(row):
+                                        val = BOLD_RE.sub(r'\1', row[ci]).strip()
+                                        if val not in SKIP_VALUES:
+                                            pairs.append(f"{header} is {val}")
+                                if pairs:
+                                    result.append("")
+                                    result.append(". ".join(pairs) + ".")
+                                    result.append("")
                         tables_linearized += 1
-                    else:
-                        # Standard table: one paragraph per row
-                        parts = []
-                        for row in data_rows:
-                            if not row:
-                                continue
-                            pairs = []
-                            for ci, header in enumerate(headers):
-                                if ci < len(row):
-                                    val = BOLD_RE.sub(r'\1', row[ci]).strip()
-                                    if val not in SKIP_VALUES:
-                                        pairs.append(f"{header}: {val}")
-                            if pairs:
-                                parts.append(". ".join(pairs))
 
-                        if parts:
-                            full_text = ". ".join(parts) + "."
-                            MAX_LIN_CHARS = 1500
-                            if len(full_text) <= MAX_LIN_CHARS:
-                                result.append("")
-                                result.append(f"[Table data: {full_text}]")
-                                result.append("")
-                            else:
-                                part_num = 1
-                                buf = ""
-                                for p in parts:
-                                    candidate = (buf + ". " + p) if buf else p
-                                    if len(candidate) > MAX_LIN_CHARS and buf:
-                                        result.append("")
-                                        result.append(f"[Table data part {part_num}: {buf}.]")
-                                        result.append("")
-                                        part_num += 1
-                                        buf = p
-                                    else:
-                                        buf = candidate
-                                if buf:
-                                    result.append("")
-                                    result.append(f"[Table data part {part_num}: {buf}.]")
-                                    result.append("")
-                            tables_linearized += 1
+                    elif n_rows <= DESCRIPTIVE_MAX:
+                        # === DESCRIPTIVE TABLE: summary only ===
+                        clean_headers = [h for h in headers if h.strip()]
+                        summary = (
+                            f"This table contains {n_rows} rows with columns: "
+                            f"{', '.join(clean_headers[:6])}."
+                        )
+                        result.append("")
+                        result.append(summary)
+                        result.append("")
+                        tables_linearized += 1
 
             # Append original table lines
             for tl in table_lines:
