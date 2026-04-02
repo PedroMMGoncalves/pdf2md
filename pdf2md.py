@@ -593,21 +593,29 @@ def linearize_tables(md: str) -> tuple[str, int]:
                         full_text = ". ".join(parts) + "."
                         # Split into chunks of ~1500 chars to stay within embedder limits
                         MAX_LIN_CHARS = 1500
+                        # Surround with blank lines so RecursiveCharacterTextSplitter
+                        # treats each block as an independent paragraph/chunk
                         if len(full_text) <= MAX_LIN_CHARS:
+                            result.append("")
                             result.append(f"[Table data: {full_text}]")
+                            result.append("")
                         else:
                             part_num = 1
                             buf = ""
                             for p in parts:
                                 candidate = (buf + ". " + p) if buf else p
                                 if len(candidate) > MAX_LIN_CHARS and buf:
+                                    result.append("")
                                     result.append(f"[Table data part {part_num}: {buf}.]")
+                                    result.append("")
                                     part_num += 1
                                     buf = p
                                 else:
                                     buf = candidate
                             if buf:
+                                result.append("")
                                 result.append(f"[Table data part {part_num}: {buf}.]")
+                                result.append("")
                         tables_linearized += 1
 
             # Append original table lines
