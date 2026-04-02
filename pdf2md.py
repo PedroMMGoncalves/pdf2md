@@ -556,27 +556,44 @@ def linearize_tables(md: str) -> tuple[str, int]:
                     # Only truly empty first header triggers transposed mode.
                     first_header_empty = headers[0].strip() == ''
 
-                    parts = []
+                    # Skip table-of-contents tables (>50% cells contain ellipsis)
+                    all_cells = [c for row in data_rows for c in row]
+                    ellipsis_count = sum(1 for c in all_cells if '\u2026' in c or '...' in c)
+                    if all_cells and ellipsis_count > len(all_cells) * 0.3:
+                        for tl in table_lines:
+                            result.append(tl)
+                        i += 0  # already incremented
+                        continue
+
                     if first_header_empty and len(headers) > 2:
-                        # Transposed table: row labels in col 0, entity names in headers
+                        # Transposed table: entity-centric linearization
+                        # One paragraph per entity (column) with all its properties
                         entity_names = headers[1:]
+                        row_labels = []
                         for row in data_rows:
-                            if not row:
-                                continue
-                            row_label = BOLD_RE.sub(r'\1', row[0]).strip()
-                            if not row_label:
-                                continue
-                            pairs = []
-                            for ci, entity in enumerate(entity_names):
-                                vi = ci + 1
+                            if row:
+                                row_labels.append(BOLD_RE.sub(r'\1', row[0]).strip())
+                            else:
+                                row_labels.append("")
+
+                        for ei, entity in enumerate(entity_names):
+                            props = []
+                            for ri, row in enumerate(data_rows):
+                                if not row or not row_labels[ri]:
+                                    continue
+                                vi = ei + 1
                                 if vi < len(row):
                                     val = BOLD_RE.sub(r'\1', row[vi]).strip()
                                     if val not in SKIP_VALUES:
-                                        pairs.append(f"{entity}={val}")
-                            if pairs:
-                                parts.append(f"{row_label}: {', '.join(pairs)}")
+                                        props.append(f"{row_labels[ri]} {val}")
+                            if props:
+                                result.append("")
+                                result.append(f"{entity}: {'. '.join(props)}.")
+                                result.append("")
+                        tables_linearized += 1
                     else:
-                        # Standard table: column headers describe each cell
+                        # Standard table: one paragraph per row
+                        parts = []
                         for row in data_rows:
                             if not row:
                                 continue
@@ -589,34 +606,31 @@ def linearize_tables(md: str) -> tuple[str, int]:
                             if pairs:
                                 parts.append(". ".join(pairs))
 
-                    if parts:
-                        full_text = ". ".join(parts) + "."
-                        # Split into chunks of ~1500 chars to stay within embedder limits
-                        MAX_LIN_CHARS = 1500
-                        # Surround with blank lines so RecursiveCharacterTextSplitter
-                        # treats each block as an independent paragraph/chunk
-                        if len(full_text) <= MAX_LIN_CHARS:
-                            result.append("")
-                            result.append(f"[Table data: {full_text}]")
-                            result.append("")
-                        else:
-                            part_num = 1
-                            buf = ""
-                            for p in parts:
-                                candidate = (buf + ". " + p) if buf else p
-                                if len(candidate) > MAX_LIN_CHARS and buf:
+                        if parts:
+                            full_text = ". ".join(parts) + "."
+                            MAX_LIN_CHARS = 1500
+                            if len(full_text) <= MAX_LIN_CHARS:
+                                result.append("")
+                                result.append(f"[Table data: {full_text}]")
+                                result.append("")
+                            else:
+                                part_num = 1
+                                buf = ""
+                                for p in parts:
+                                    candidate = (buf + ". " + p) if buf else p
+                                    if len(candidate) > MAX_LIN_CHARS and buf:
+                                        result.append("")
+                                        result.append(f"[Table data part {part_num}: {buf}.]")
+                                        result.append("")
+                                        part_num += 1
+                                        buf = p
+                                    else:
+                                        buf = candidate
+                                if buf:
                                     result.append("")
                                     result.append(f"[Table data part {part_num}: {buf}.]")
                                     result.append("")
-                                    part_num += 1
-                                    buf = p
-                                else:
-                                    buf = candidate
-                            if buf:
-                                result.append("")
-                                result.append(f"[Table data part {part_num}: {buf}.]")
-                                result.append("")
-                        tables_linearized += 1
+                            tables_linearized += 1
 
             # Append original table lines
             for tl in table_lines:
