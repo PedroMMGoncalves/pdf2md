@@ -396,6 +396,22 @@ def clean_markdown(md: str) -> tuple[str, dict]:
             kept.append(line)
     lines = kept
 
+    # -- Pass 1b: remove picture text blocks (OCR noise from figures) --
+    picture_removed = 0
+    in_picture = False
+    kept = []
+    for line in lines:
+        if re.search(r'-{3,}\s*Start of picture text\s*-{3,}', line, re.IGNORECASE):
+            in_picture = True
+            picture_removed += 1
+            continue
+        if re.search(r'-{3,}\s*End of picture text\s*-{3,}', line, re.IGNORECASE):
+            in_picture = False
+            continue
+        if not in_picture:
+            kept.append(line)
+    lines = kept
+
     # -- Pass 2: detect repeated short headers (line with <6 words appearing >3x) --
     from collections import Counter
     short_lines = [l.strip() for l in lines
@@ -433,8 +449,9 @@ def clean_markdown(md: str) -> tuple[str, dict]:
     cleaned = re.sub(r'\n{4,}', '\n\n\n', cleaned)
 
     stats = {
-        "lines_removed": images_removed + headers_removed + page_numbers_removed,
+        "lines_removed": images_removed + headers_removed + page_numbers_removed + picture_removed,
         "images_removed": images_removed,
+        "picture_blocks_removed": picture_removed,
         "headers_removed": headers_removed,
         "page_numbers_removed": page_numbers_removed,
         "br_cleaned": br_cleaned,
@@ -1214,6 +1231,10 @@ for fname, r in active.items():
             if clean_info:
                 clean_info += " &middot; "
             clean_info += f"{cs['ocr_pages']} paginas OCR processadas"
+        if cs.get("picture_blocks_removed", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['picture_blocks_removed']} blocos de figura removidos"
         if cs.get("hyphens_fixed", 0) > 0:
             if clean_info:
                 clean_info += " &middot; "
