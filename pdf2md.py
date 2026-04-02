@@ -541,7 +541,7 @@ def linearize_tables(md: str) -> tuple[str, int]:
                 data_rows = []
                 for tl in table_lines[2:]:
                     cells = [c.strip() for c in tl.split('|')]
-                    cells = [c for c in cells if c is not None]
+                    # Strip leading/trailing empty strings from pipe split
                     # Remove empty strings from split edges
                     if cells and cells[0] == '':
                         cells = cells[1:]
@@ -552,9 +552,9 @@ def linearize_tables(md: str) -> tuple[str, int]:
                 # Skip large tables (sample lists etc.)
                 if len(data_rows) <= MAX_DATA_ROWS and len(headers) >= 2:
                     # Determine if first column is empty header (Table 7 style)
-                    # where columns are entity names (C-1, C-2...) and rows are properties
-                    first_header_empty = (headers[0].strip() == '' or
-                                          headers[0].strip() in ('#', 'no', 'no.'))
+                    # where columns are entity names (C-1, C-2...) and rows are properties.
+                    # Only truly empty first header triggers transposed mode.
+                    first_header_empty = headers[0].strip() == ''
 
                     parts = []
                     if first_header_empty and len(headers) > 2:
@@ -590,8 +590,24 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                 parts.append(". ".join(pairs))
 
                     if parts:
-                        linearized = "[Table data: " + ". ".join(parts) + ".]"
-                        result.append(linearized)
+                        full_text = ". ".join(parts) + "."
+                        # Split into chunks of ~1500 chars to stay within embedder limits
+                        MAX_LIN_CHARS = 1500
+                        if len(full_text) <= MAX_LIN_CHARS:
+                            result.append(f"[Table data: {full_text}]")
+                        else:
+                            part_num = 1
+                            buf = ""
+                            for p in parts:
+                                candidate = (buf + ". " + p) if buf else p
+                                if len(candidate) > MAX_LIN_CHARS and buf:
+                                    result.append(f"[Table data part {part_num}: {buf}.]")
+                                    part_num += 1
+                                    buf = p
+                                else:
+                                    buf = candidate
+                            if buf:
+                                result.append(f"[Table data part {part_num}: {buf}.]")
                         tables_linearized += 1
 
             # Append original table lines
