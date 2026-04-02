@@ -492,6 +492,119 @@ def inject_table_context(md: str) -> tuple[str, int]:
     return "\n".join(result), tables_annotated
 
 
+def linearize_tables(md: str) -> tuple[str, int]:
+    """
+    Convert Markdown tables into natural-language text that embedding models
+    can index effectively. Tables are bidimensional but embeddings are linear;
+    a cell value like '29.2' means nothing without knowing it belongs to column
+    'C-2' and row 'Bottom water salinity'. This function generates a text
+    paragraph before each table that explicitly links every value to its
+    row and column labels.
+
+    Tables with >30 data rows are skipped (too large, e.g. sample lists).
+    The original table is preserved; linearized text is prepended.
+
+    Returns (modified_md, tables_linearized).
+    """
+    PIPE_RE = re.compile(r'^\s*\|')
+    SEP_RE = re.compile(r'^[\s|:-]+$')
+    BOLD_RE = re.compile(r'\*\*(.+?)\*\*')
+    SKIP_VALUES = {'', '-', '—', '–'}
+    MAX_DATA_ROWS = 30
+
+    lines = md.splitlines()
+    result = []
+    tables_linearized = 0
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+
+        # Detect start of a table block
+        if PIPE_RE.match(line):
+            table_lines = []
+            while i < len(lines) and PIPE_RE.match(lines[i]):
+                table_lines.append(lines[i])
+                i += 1
+
+            # Parse table: need at least header + separator + 1 data row
+            if len(table_lines) >= 3 and SEP_RE.match(table_lines[1]):
+                raw_headers = [c.strip() for c in table_lines[0].split('|')]
+                # Remove leading/trailing empty strings from split, but preserve
+                # internal empty cells (they indicate transposed table layout)
+                if raw_headers and raw_headers[0] == '':
+                    raw_headers = raw_headers[1:]
+                if raw_headers and raw_headers[-1] == '':
+                    raw_headers = raw_headers[:-1]
+                headers = [BOLD_RE.sub(r'\1', h) for h in raw_headers]
+
+                data_rows = []
+                for tl in table_lines[2:]:
+                    cells = [c.strip() for c in tl.split('|')]
+                    cells = [c for c in cells if c is not None]
+                    # Remove empty strings from split edges
+                    if cells and cells[0] == '':
+                        cells = cells[1:]
+                    if cells and cells[-1] == '':
+                        cells = cells[:-1]
+                    data_rows.append(cells)
+
+                # Skip large tables (sample lists etc.)
+                if len(data_rows) <= MAX_DATA_ROWS and len(headers) >= 2:
+                    # Determine if first column is empty header (Table 7 style)
+                    # where columns are entity names (C-1, C-2...) and rows are properties
+                    first_header_empty = (headers[0].strip() == '' or
+                                          headers[0].strip() in ('#', 'no', 'no.'))
+
+                    parts = []
+                    if first_header_empty and len(headers) > 2:
+                        # Transposed table: row labels in col 0, entity names in headers
+                        entity_names = headers[1:]
+                        for row in data_rows:
+                            if not row:
+                                continue
+                            row_label = BOLD_RE.sub(r'\1', row[0]).strip()
+                            if not row_label:
+                                continue
+                            pairs = []
+                            for ci, entity in enumerate(entity_names):
+                                vi = ci + 1
+                                if vi < len(row):
+                                    val = BOLD_RE.sub(r'\1', row[vi]).strip()
+                                    if val not in SKIP_VALUES:
+                                        pairs.append(f"{entity}={val}")
+                            if pairs:
+                                parts.append(f"{row_label}: {', '.join(pairs)}")
+                    else:
+                        # Standard table: column headers describe each cell
+                        for row in data_rows:
+                            if not row:
+                                continue
+                            pairs = []
+                            for ci, header in enumerate(headers):
+                                if ci < len(row):
+                                    val = BOLD_RE.sub(r'\1', row[ci]).strip()
+                                    if val not in SKIP_VALUES:
+                                        pairs.append(f"{header}: {val}")
+                            if pairs:
+                                parts.append(". ".join(pairs))
+
+                    if parts:
+                        linearized = "[Table data: " + ". ".join(parts) + ".]"
+                        result.append(linearized)
+                        tables_linearized += 1
+
+            # Append original table lines
+            for tl in table_lines:
+                result.append(tl)
+            continue
+
+        result.append(line)
+        i += 1
+
+    return "\n".join(result), tables_linearized
+
+
 def propagate_headings(md: str) -> tuple[str, int]:
     """
     Injects section-context HTML comments at regular intervals in long sections
@@ -722,6 +835,7 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     md, clean_stats = clean_markdown(md)
     md = protect_tables(md)
     md, tables_annotated = inject_table_context(md)
+    md, tables_linearized = linearize_tables(md)
     md, headings_injected = propagate_headings(md)
 
     # --- Bibliography detection ---
@@ -729,6 +843,7 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
 
     md, chunk_markers = insert_chunk_markers(md)
     clean_stats["tables_annotated"] = tables_annotated
+    clean_stats["tables_linearized"] = tables_linearized
     clean_stats["headings_injected"] = headings_injected
     clean_stats["chunk_markers"] = chunk_markers
     clean_stats["ocr_pages"] = ocr_pages
@@ -753,6 +868,7 @@ def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
     md, clean_stats = clean_markdown(md)
     md = protect_tables(md)
     md, tables_annotated = inject_table_context(md)
+    md, tables_linearized = linearize_tables(md)
     md, headings_injected = propagate_headings(md)
 
     # --- Bibliography detection ---
@@ -760,6 +876,7 @@ def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
 
     md, chunk_markers = insert_chunk_markers(md)
     clean_stats["tables_annotated"] = tables_annotated
+    clean_stats["tables_linearized"] = tables_linearized
     clean_stats["headings_injected"] = headings_injected
     clean_stats["chunk_markers"] = chunk_markers
     clean_stats["ocr_pages"] = 0
@@ -1219,6 +1336,10 @@ for fname, r in active.items():
             if clean_info:
                 clean_info += " &middot; "
             clean_info += f"{cs['tables_annotated']} tabelas contextualizadas"
+        if cs.get("tables_linearized", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['tables_linearized']} tabelas linearizadas para RAG"
         if cs.get("headings_injected", 0) > 0:
             if clean_info:
                 clean_info += " &middot; "
