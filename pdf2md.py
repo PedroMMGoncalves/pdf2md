@@ -341,11 +341,6 @@ def extract_metadata(pdf_bytes: bytes) -> dict:
                         best_text = span["text"].strip()
         if best_text:
             result["title_heuristic"] = best_text
-    # Extract DOIs from full text
-    full_text = ""
-    for page in doc:
-        full_text += page.get_text()
-    result["dois"] = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', full_text)))
     doc.close()
     return result
 
@@ -719,7 +714,7 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     clean_stats["total_pages"] = total_pages
     clean_stats["hyphens_fixed"] = hyphens_fixed
     clean_stats["has_bibliography"] = has_bibliography
-    clean_stats["dois"] = metadata.get("dois", [])
+    clean_stats["dois"] = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', md)))
     return md, clean_stats, metadata
 
 
@@ -806,11 +801,9 @@ def quality_check(md: str) -> dict:
 
     table_rows = max(0, sum(1 for l in md.splitlines() if l.strip().startswith("|")) - 1)
     coords     = len(re.findall(r'\b-?\d{1,3}\.\d{3,}\b|\b\d{1,3}[°]\s*\d{1,2}[\'′]', md))
-    dois       = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', md)))
 
     return {"score": score, "issues": issues,
-            "words": words, "table_rows": table_rows, "coords": coords,
-            "dois": dois}
+            "words": words, "table_rows": table_rows, "coords": coords}
 
 
 def chunk_document(md: str, chunk_tokens: int = 1000, overlap_tokens: int = 200) -> list[dict]:
