@@ -1,0 +1,1333 @@
+#!/usr/bin/env python3
+"""
+PDF to Markdown Converter -- Self-contained, single file
+PanAfGeo+ Training Tool | LNEG / 41 Norte
+
+USAGE:  python pdf2md.py   (or double-click START.bat on Windows)
+
+First run installs its own dependencies. Requires Python 3.9+, nothing else.
+To share: copy this single .py file. Nothing else needed.
+"""
+
+# ── Bootstrap ──────────────────────────────────────────────────────────────────
+import sys, subprocess, importlib.util, os
+
+DEPS = {
+    "streamlit":   "streamlit>=1.32",
+    "pymupdf4llm": "pymupdf4llm>=0.0.17",
+    "pymupdf":     "pymupdf>=1.24",
+}
+
+def _ensure_deps():
+    missing = [pkg for mod, pkg in DEPS.items()
+               if not importlib.util.find_spec(mod)]
+    if missing:
+        print("\n[pdf2md] First run -- installing dependencies...")
+        for p in missing:
+            print(f"  -> {p}")
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", *missing, "--quiet"],
+            stdout=subprocess.DEVNULL,
+        )
+        print("[pdf2md] Ready.\n")
+
+def _in_streamlit():
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx() is not None
+    except Exception:
+        return False
+
+if __name__ == "__main__" and not _in_streamlit():
+    _ensure_deps()
+    subprocess.run([
+        sys.executable, "-m", "streamlit", "run", os.path.abspath(__file__),
+        "--server.headless",          "false",
+        "--browser.gatherUsageStats", "false",
+        "--server.port",              "8501",
+        "--theme.base",               "dark",
+    ])
+    sys.exit()
+
+
+# ── Imports (only reached inside Streamlit context) ────────────────────────────
+import streamlit as st
+import pymupdf4llm
+import fitz
+import tempfile, pathlib, zipfile, io, re, time, shutil
+
+# ── Page config ────────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="PDF to MD | PanAfGeo+",
+    page_icon="🪨",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# ── CSS: mirrors PanAfGeo+ UAV Checklist visual identity ──────────────────────
+st.markdown("""
+<style>
+:root {
+    --bg:       #0d1117;
+    --bg2:      #131920;
+    --bg3:      #1a2332;
+    --border:   #1e2d3d;
+    --yellow:   #f0a500;
+    --cyan:     #00e5cc;
+    --red:      #ff4455;
+    --green:    #00cc88;
+    --text:     #c8d0d9;
+    --dim:      #5a7080;
+    --font:     'Courier New', Courier, monospace;
+}
+
+html, body, [class*="css"] { font-family: var(--font); background: var(--bg); color: var(--text); }
+.stApp                      { background: var(--bg); }
+.block-container            { padding: 0 !important; max-width: 1400px !important; margin: 0 auto !important; }
+#MainMenu, footer, header   { visibility: hidden; }
+
+/* Responsive scaling */
+@media (min-width: 1800px) {
+    :root { font-size: 15px; }
+}
+@media (min-width: 2400px) {
+    :root { font-size: 16px; }
+    .block-container { max-width: 1600px !important; }
+}
+@media (max-width: 900px) {
+    :root { font-size: 13px; }
+    .block-container { max-width: 100% !important; }
+    .topbar { padding: 0.4rem 1rem; }
+    .sec { padding: 0.35rem 1rem; }
+    .metrics { flex-wrap: wrap; }
+    .mc { min-width: 45%; }
+    .frow { flex-wrap: wrap; gap: 0.75rem; padding: 0.5rem 1rem; }
+}
+
+/* Top bar */
+.topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--bg2); border-bottom: 2px solid var(--yellow);
+    padding: 0.6rem 2rem; position: sticky; top: 0; z-index: 100;
+    max-width: 1400px; margin: 0 auto;
+}
+@media (min-width: 2400px) { .topbar { max-width: 1600px; } }
+.topbar-left  { display: flex; align-items: center; gap: 0.75rem; }
+.topbar-bar   { width: 4px; height: 32px; background: var(--yellow); border-radius: 2px; }
+.topbar-sub   { font-size: 0.65rem; color: var(--yellow); letter-spacing: 3px; text-transform: uppercase; }
+.topbar-title { font-size: 1.05rem; font-weight: 700; color: #fff; letter-spacing: 4px; text-transform: uppercase; }
+.topbar-meta  { font-size: 0.6rem; color: var(--dim); text-align: right; letter-spacing: 1px; line-height: 1.9; text-transform: uppercase; }
+
+/* Section headers */
+.sec {
+    display: flex; align-items: center; gap: 0.6rem;
+    padding: 0.45rem 2rem; background: var(--bg3);
+    border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+    margin-top: 0.75rem;
+}
+.sec-dot   { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.sec-sub   { font-size: 0.6rem; letter-spacing: 3px; text-transform: uppercase; color: var(--dim); }
+.sec-title { font-size: 0.85rem; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; }
+
+/* Metrics */
+.metrics { display: flex; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.mc {
+    flex: 1; padding: 1rem 2rem; border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 0.2rem;
+    min-width: 120px;
+}
+.mc:last-child { border-right: none; }
+.mc-label { font-size: 0.58rem; letter-spacing: 3px; text-transform: uppercase; color: var(--dim); }
+.mc-value { font-size: 1.55rem; font-weight: 700; line-height: 1; color: #fff; }
+.mc-value.y { color: var(--yellow); }
+.mc-value.g { color: var(--green); }
+.mc-value.r { color: var(--red); }
+.mc-value.c { color: var(--cyan); }
+
+/* File row header */
+.frow {
+    display: flex; align-items: center; gap: 1.5rem;
+    padding: 0.7rem 2rem; background: var(--bg2);
+    border-bottom: 1px solid var(--border); margin-top: 2px;
+}
+.frow-name { font-size: 0.82rem; font-weight: 700; color: #fff; flex: 1; letter-spacing: 1px; word-break: break-all; }
+.frow-stats { display: flex; gap: 2rem; flex-shrink: 0; }
+.fstat { text-align: center; }
+.fstat-l { font-size: 0.55rem; letter-spacing: 2px; text-transform: uppercase; color: var(--dim); }
+.fstat-v { font-size: 0.8rem; font-weight: 700; color: var(--text); }
+
+/* Badges */
+.badge { font-size: 0.58rem; font-weight: 700; letter-spacing: 2px; padding: 0.2rem 0.55rem; border-radius: 2px; text-transform: uppercase; flex-shrink: 0; }
+.ok   { background: rgba(0,204,136,.15); color: var(--green); border: 1px solid var(--green); }
+.warn { background: rgba(240,165,0,.15);  color: var(--yellow); border: 1px solid var(--yellow); }
+.fail { background: var(--red); color: #fff; }
+
+/* Issue rows */
+.issue {
+    display: flex; gap: 0.75rem; align-items: flex-start;
+    padding: 0.45rem 2rem; font-size: 0.76rem; line-height: 1.6;
+    margin: 1px 0;
+}
+.issue.w { background: rgba(240,165,0,.06); border-left: 3px solid var(--yellow); color: #c8a04a; }
+.issue.f { background: rgba(255,68,85,.06); border-left: 3px solid var(--red);    color: #c86070; }
+
+/* Download button */
+.stDownloadButton > button {
+    background: var(--bg3) !important; color: var(--yellow) !important;
+    border: 1px solid var(--yellow) !important; border-radius: 2px !important;
+    font-family: var(--font) !important; font-size: 0.72rem !important;
+    letter-spacing: 2px !important; text-transform: uppercase !important;
+    padding: 0.4rem 1.2rem !important;
+}
+.stDownloadButton > button:hover { background: rgba(240,165,0,.1) !important; }
+
+/* Expander */
+div[data-testid="stExpander"] {
+    background: var(--bg2) !important; border: 1px solid var(--border) !important;
+    border-radius: 2px !important; margin: 0.25rem 2rem !important;
+}
+
+/* File uploader */
+div[data-testid="stFileUploader"] {
+    background: var(--bg2); border: 1px dashed var(--border); border-radius: 4px; padding: 0.5rem;
+}
+div[data-testid="stFileUploader"] small,
+div[data-testid="stFileUploader"] p,
+div[data-testid="stFileUploader"] span:not([data-testid="stIconMaterial"]) {
+    font-family: var(--font) !important;
+}
+/* Protect the upload button icon from monospace override */
+div[data-testid="stFileUploader"] button span[data-testid="stIconMaterial"] {
+    font-family: 'Material Symbols Rounded' !important;
+}
+
+/* Select box styling */
+div[data-testid="stSelectbox"] {
+    max-width: 400px;
+}
+
+/* Footer */
+.foot {
+    border-top: 1px solid var(--border); padding: 0.6rem 2rem;
+    font-size: 0.6rem; color: var(--dim); letter-spacing: 1px;
+    display: flex; justify-content: space-between; margin-top: 2rem;
+}
+
+/* Spacing util */
+.gap { height: 0.6rem; }
+
+/* ── Chunk cards ── */
+.chunk-grid {
+    display: flex; flex-direction: column; gap: 0.4rem;
+    padding: 0.75rem 2rem 1rem 2rem;
+}
+.chunk-card {
+    background: var(--bg3); border: 1px solid var(--border);
+    border-radius: 3px; overflow: hidden;
+}
+.chunk-card.split { border-color: var(--red); }
+.chunk-card.coord { border-color: var(--yellow); }
+.chunk-head {
+    display: flex; align-items: center; gap: 1rem;
+    padding: 0.4rem 0.85rem; background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+}
+.chunk-num   { font-size: 0.65rem; font-weight: 700; color: var(--dim); letter-spacing: 2px; min-width: 4rem; }
+.chunk-tok   { font-size: 0.65rem; color: var(--dim); letter-spacing: 1px; flex: 1; }
+.chunk-warn  { display: flex; gap: 0.4rem; }
+.chunk-body  {
+    padding: 0.65rem 0.85rem; font-size: 0.75rem; color: #8a9ab0;
+    line-height: 1.7; white-space: pre-wrap; word-break: break-word;
+    max-height: 120px; overflow: hidden; position: relative;
+}
+.chunk-body::after {
+    content: ''; position: absolute; bottom: 0; left: 0; right: 0;
+    height: 30px; background: linear-gradient(transparent, var(--bg3));
+}
+.chunk-summary {
+    padding: 0.5rem 2rem; font-size: 0.7rem; color: var(--dim);
+    letter-spacing: 1px; border-bottom: 1px solid var(--border);
+    display: flex; gap: 2rem; align-items: center;
+}
+.chunk-summary b { color: var(--text); }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ── Tesseract OCR detection ───────────────────────────────────────────────────
+
+def _find_tesseract() -> dict | None:
+    """Locate Tesseract OCR binary. Returns {"path":..., "tessdata":...} or None."""
+    candidates = []
+    found = shutil.which("tesseract")
+    if found:
+        candidates.append(found)
+    if sys.platform == "win32":
+        for prog in [os.environ.get("PROGRAMFILES", ""),
+                     os.environ.get("PROGRAMFILES(X86)", "")]:
+            if prog:
+                candidates.append(os.path.join(prog, "Tesseract-OCR", "tesseract.exe"))
+    else:
+        candidates.extend(["/usr/bin/tesseract", "/usr/local/bin/tesseract"])
+    for path in candidates:
+        if os.path.isfile(path):
+            tessdata = os.path.join(os.path.dirname(path), "tessdata")
+            if os.path.isdir(tessdata):
+                os.environ["TESSDATA_PREFIX"] = tessdata
+            return {"path": path, "tessdata": tessdata}
+    return None
+
+TESSERACT = _find_tesseract()
+
+
+def _is_scanned_page(page) -> bool:
+    """Heuristic: page has <30 words of text but images covering >80% of area."""
+    text = page.get_text().strip()
+    if len(text.split()) > 30:
+        return False
+    images = page.get_images(full=True)
+    if not images:
+        return False
+    page_area = page.rect.width * page.rect.height
+    if page_area == 0:
+        return False
+    img_area = 0
+    for img in images:
+        try:
+            bbox = page.get_image_bbox(img)
+            img_area += bbox.width * bbox.height
+        except Exception:
+            pass
+    return img_area > 0.8 * page_area
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def repair_hyphenation(md: str) -> tuple[str, int]:
+    """Rejoin words broken by end-of-line hyphenation (e.g. geo-\\nlogia -> geologia)."""
+    fixed, count = re.subn(r'(\w)-\n(\w)', r'\1\2\n', md)
+    return fixed, count
+
+
+def extract_metadata(pdf_bytes: bytes) -> dict:
+    """Extract PDF metadata + heuristic title from first page font sizes."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    meta = doc.metadata or {}
+    result = {
+        "title": meta.get("title", ""),
+        "author": meta.get("author", ""),
+        "subject": meta.get("subject", ""),
+        "creator": meta.get("creator", ""),
+        "creation_date": meta.get("creationDate", ""),
+        "page_count": len(doc),
+        "dois": [],
+    }
+    # Heuristic title from largest font on first page
+    if not result["title"] and len(doc) > 0:
+        blocks = doc[0].get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+        best_size = 0
+        best_text = ""
+        for b in blocks:
+            if b.get("type") != 0:
+                continue
+            for line in b.get("lines", []):
+                for span in line.get("spans", []):
+                    if span["size"] > best_size and len(span["text"].strip()) > 5:
+                        best_size = span["size"]
+                        best_text = span["text"].strip()
+        if best_text:
+            result["title_heuristic"] = best_text
+    # Extract DOIs from full text
+    full_text = ""
+    for page in doc:
+        full_text += page.get_text()
+    result["dois"] = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', full_text)))
+    doc.close()
+    return result
+
+
+def detect_bibliography(md: str) -> tuple[str, bool]:
+    """
+    Detect references/bibliography section and tag it with an HTML comment
+    so RAG chunkers can deprioritize it.
+    """
+    bib_re = re.compile(
+        r'^(#{1,3}\s*(?:references|bibliography|bibliografia|referências|literatur|cited))',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    m = bib_re.search(md)
+    if not m:
+        return md, False
+    pos = m.start()
+    md = md[:pos] + "<!-- bibliography-start -->\n" + md[pos:]
+    return md, True
+
+
+def clean_markdown(md: str) -> tuple[str, dict]:
+    """
+    Remove noise from PDF-to-Markdown conversion that has no semantic value
+    for the LLM but consumes context tokens.
+
+    Returns (cleaned_md, stats) where stats has keys:
+        lines_removed, images_removed, headers_removed, page_numbers_removed,
+        original_lines, cleaned_lines
+    """
+    lines = md.splitlines()
+    original_count = len(lines)
+
+    # -- Pass 0: clean <br> tags inside table cells --
+    br_re = re.compile(r'<br\s*/?>', re.IGNORECASE)
+    br_cleaned = 0
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("|") and br_re.search(line):
+            lines[idx] = re.sub(r'\s*<br\s*/?>\s*', ' ', line, flags=re.IGNORECASE)
+            lines[idx] = re.sub(r'  +', ' ', lines[idx])
+            br_cleaned += 1
+
+    # -- Pass 1: remove image placeholders --
+    img_re = re.compile(r'==>.*?intentionally omitted.*?<==', re.IGNORECASE)
+    images_removed = 0
+    kept = []
+    for line in lines:
+        if img_re.search(line):
+            images_removed += 1
+        else:
+            kept.append(line)
+    lines = kept
+
+    # -- Pass 2: detect repeated short headers (line with <6 words appearing >3x) --
+    from collections import Counter
+    short_lines = [l.strip() for l in lines
+                   if l.strip()
+                   and len(l.split()) < 6
+                   and not l.strip().startswith("|")
+                   and not l.strip().startswith("#")
+                   and not re.match(r'\*\*Table\s+\d+', l.strip())
+                   and not re.search(r'\b-?\d{1,3}\.\d{3,}\b|\b\d{1,3}[°]\s*\d{1,2}[\'′]', l)]
+    counts = Counter(short_lines)
+    repeated = {text for text, cnt in counts.items() if cnt > 3}
+
+    headers_removed = 0
+    kept = []
+    for line in lines:
+        if line.strip() in repeated:
+            headers_removed += 1
+        else:
+            kept.append(line)
+    lines = kept
+
+    # -- Pass 3: remove standalone page numbers --
+    page_re = re.compile(r'^\s*\d{1,3}\s*$')
+    page_numbers_removed = 0
+    kept = []
+    for line in lines:
+        if page_re.match(line):
+            page_numbers_removed += 1
+        else:
+            kept.append(line)
+    lines = kept
+
+    # -- Collapse runs of >2 blank lines into 2 --
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r'\n{4,}', '\n\n\n', cleaned)
+
+    stats = {
+        "lines_removed": images_removed + headers_removed + page_numbers_removed,
+        "images_removed": images_removed,
+        "headers_removed": headers_removed,
+        "page_numbers_removed": page_numbers_removed,
+        "br_cleaned": br_cleaned,
+        "original_lines": original_count,
+        "cleaned_lines": len(cleaned.splitlines()),
+    }
+    return cleaned, stats
+
+
+def inject_table_context(md: str) -> tuple[str, int]:
+    """
+    Detects table titles (**Table N:** or **Table N.**) and injects the title
+    as an HTML comment immediately before the first | row of the following table.
+
+    Returns (modified_md, tables_annotated).
+    """
+    lines = md.splitlines()
+    title_re = re.compile(r'\*\*Table\s+(\d+)[.:]\*\*\s*(.*)')
+
+    pending_title = None
+    result = []
+    tables_annotated = 0
+
+    for line in lines:
+        m = title_re.search(line)
+        if m:
+            num = m.group(1)
+            desc = m.group(2).rstrip('.').strip()
+            pending_title = f"<!-- context: Table {num} {desc} -->"
+
+        if pending_title and line.strip().startswith("|"):
+            result.append(pending_title)
+            pending_title = None
+            tables_annotated += 1
+
+        result.append(line)
+
+    return "\n".join(result), tables_annotated
+
+
+def propagate_headings(md: str) -> tuple[str, int]:
+    """
+    Injects section-context HTML comments at regular intervals in long sections
+    so that every chunk produced by ANY chunker carries its heading identity.
+
+    A 3B model receiving a chunk like:
+        "The drilling reached 12.5m depth..."
+    has no idea which borehole this refers to. After propagation:
+        "<!-- section: 3. Field methods > 3.2 Borehole C-1 -->
+         The drilling reached 12.5m depth..."
+
+    The comment is invisible when rendered but included in embeddings and
+    visible to the LLM, dramatically improving retrieval + comprehension.
+
+    Returns (modified_md, injections_count).
+    """
+    lines = md.splitlines()
+    heading_re = re.compile(r'^(#{1,4})\s+(.+)')
+
+    result = []
+    headings = {}          # level -> heading text
+    chars_since = 0
+    injections = 0
+    INTERVAL = 2000        # ~500 tokens between reminders
+
+    for line in lines:
+        m = heading_re.match(line)
+        if m:
+            level = len(m.group(1))
+            headings[level] = m.group(2).strip()
+            # Clear deeper levels when a higher heading appears
+            for k in list(headings):
+                if k > level:
+                    del headings[k]
+            chars_since = 0
+            result.append(line)
+            continue
+
+        chars_since += len(line) + 1
+
+        # At blank-line boundaries in long sections, inject heading context
+        if (chars_since > INTERVAL and headings
+                and line.strip() == ""
+                and not line.startswith("|")):
+            breadcrumb = " > ".join(
+                headings[k] for k in sorted(headings)
+            )
+            result.append(line)
+            result.append(f"<!-- section: {breadcrumb} -->")
+            chars_since = 0
+            injections += 1
+        else:
+            result.append(line)
+
+    return "\n".join(result), injections
+
+
+def protect_tables(md: str) -> str:
+    """
+    Ensures table blocks are contiguous and clearly delimited so that
+    chunkers treat them as atomic units:
+    - Removes stray blank lines between a table caption and the table itself
+    - Adds a clear blank line after each table block
+    """
+    lines = md.splitlines()
+    result = []
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+
+        # Detect table caption: **Table N:** or **Table N.**
+        if re.match(r'\s*\*\*Table\s+\d+[.:]\*\*', line):
+            result.append(line)
+            i += 1
+            # Skip blank lines between caption and table start
+            while i < len(lines) and lines[i].strip() == "":
+                i += 1
+            # If next non-blank line is a table row, add single blank line
+            if i < len(lines) and lines[i].strip().startswith("|"):
+                result.append("")
+            continue
+
+        # Detect end of a table block: line is |..., next line is not |...
+        if (line.strip().startswith("|")
+                and (i + 1 >= len(lines)
+                     or not lines[i + 1].strip().startswith("|"))):
+            result.append(line)
+            # Ensure blank line after table for clean chunk boundary
+            if i + 1 < len(lines) and lines[i + 1].strip() != "":
+                result.append("")
+            i += 1
+            continue
+
+        result.append(line)
+        i += 1
+
+    return "\n".join(result)
+
+
+def insert_chunk_markers(md: str, target_tokens: int = 500) -> tuple[str, int]:
+    """
+    Inserts Markdown horizontal rules (---) at optimal split points so that
+    AnythingLLM (or any chunker configured to split on ---) produces clean,
+    semantically coherent chunks.
+
+    Split points are chosen in priority order:
+    1. Before ## and ### headings (natural section boundaries)
+    2. After table blocks (tables stay whole)
+    3. At paragraph boundaries when a section exceeds target_tokens
+
+    Never inserts --- inside a table block or within target_tokens/2 of the
+    previous marker (avoids micro-chunks).
+
+    Returns (modified_md, markers_inserted).
+    """
+    HEADING_RE = re.compile(r'^#{1,4}\s+')
+    target_chars = target_tokens * 4
+    min_gap      = target_chars // 2  # minimum chars between markers
+
+    lines = md.splitlines()
+    result = []
+    chars_since_marker = 0
+    markers = 0
+    in_table = False
+    prev_was_table = False
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        is_heading = bool(HEADING_RE.match(line))
+        is_table   = stripped.startswith("|")
+        is_blank   = stripped == ""
+        is_context = stripped.startswith("<!-- context:")
+        is_section = stripped.startswith("<!-- section:")
+
+        # Track table state
+        if is_table or is_context:
+            in_table = True
+        elif in_table and not is_table and not is_blank:
+            in_table = False
+            prev_was_table = True
+
+        # Rule 1: Insert --- before headings (if enough content since last marker)
+        if is_heading and chars_since_marker > min_gap:
+            result.append("")
+            result.append("---")
+            result.append("")
+            chars_since_marker = 0
+            markers += 1
+
+        # Rule 2: Insert --- after table blocks end
+        elif prev_was_table and not is_table and chars_since_marker > min_gap:
+            result.append("")
+            result.append("---")
+            result.append("")
+            chars_since_marker = 0
+            markers += 1
+
+        # Rule 3: At paragraph boundaries in long sections
+        elif (is_blank and not in_table
+              and chars_since_marker > target_chars):
+            result.append(line)
+            result.append("---")
+            chars_since_marker = 0
+            markers += 1
+            prev_was_table = False
+            continue
+
+        if not is_table:
+            prev_was_table = False
+
+        result.append(line)
+        chars_since_marker += len(line) + 1
+
+    return "\n".join(result), markers
+
+
+def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple[str, dict, dict]:
+    """Returns (md, cleaning_stats, metadata) with full pipeline including
+    OCR for scanned pages, hyphenation repair, and bibliography tagging."""
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(pdf_bytes)
+        tmp_path = tmp.name
+    try:
+        md = pymupdf4llm.to_markdown(tmp_path, table_strategy=table_strategy)
+
+        # --- OCR pass for scanned pages ---
+        ocr_pages = 0
+        total_pages = 0
+        if TESSERACT:
+            doc = fitz.open(tmp_path)
+            total_pages = len(doc)
+            ocr_sections = []
+            for page_num in range(total_pages):
+                page = doc[page_num]
+                if _is_scanned_page(page):
+                    try:
+                        tp = page.get_textpage_ocr(language="eng+por", dpi=300)
+                        ocr_text = page.get_text("text", textpage=tp).strip()
+                        if ocr_text:
+                            ocr_sections.append(
+                                f"\n\n<!-- OCR: page {page_num + 1} -->\n"
+                                f"## [OCR] Pagina {page_num + 1}\n\n"
+                                f"{ocr_text}\n"
+                            )
+                            ocr_pages += 1
+                    except Exception:
+                        pass
+            doc.close()
+            if ocr_sections:
+                md += "\n".join(ocr_sections)
+        else:
+            doc = fitz.open(tmp_path)
+            total_pages = len(doc)
+            doc.close()
+    finally:
+        pathlib.Path(tmp_path).unlink(missing_ok=True)
+
+    # --- Extract metadata ---
+    metadata = extract_metadata(pdf_bytes)
+
+    # --- Hyphenation repair ---
+    md, hyphens_fixed = repair_hyphenation(md)
+
+    # --- Standard cleaning pipeline ---
+    md, clean_stats = clean_markdown(md)
+    md = protect_tables(md)
+    md, tables_annotated = inject_table_context(md)
+    md, headings_injected = propagate_headings(md)
+
+    # --- Bibliography detection ---
+    md, has_bibliography = detect_bibliography(md)
+
+    md, chunk_markers = insert_chunk_markers(md)
+    clean_stats["tables_annotated"] = tables_annotated
+    clean_stats["headings_injected"] = headings_injected
+    clean_stats["chunk_markers"] = chunk_markers
+    clean_stats["ocr_pages"] = ocr_pages
+    clean_stats["total_pages"] = total_pages
+    clean_stats["hyphens_fixed"] = hyphens_fixed
+    clean_stats["has_bibliography"] = has_bibliography
+    clean_stats["dois"] = metadata.get("dois", [])
+    return md, clean_stats, metadata
+
+
+def quality_check(md: str) -> dict:
+    """
+    Heuristic quality assessment with OCR-aware diagnostics.
+    """
+    issues, score = [], "GOOD"
+    words = len(md.split())
+
+    # Detect OCR'd pages from markers
+    ocr_markers = re.findall(r'<!-- OCR: page (\d+) -->', md)
+    ocr_count = len(ocr_markers)
+
+    if words < 80:
+        if ocr_count > 0:
+            issues.append(
+                f"Contagem de palavras baixa mesmo apos OCR de {ocr_count} pagina(s). "
+                "Verificar qualidade do scan original.")
+        elif TESSERACT:
+            issues.append(
+                "Contagem de palavras muito baixa -- documento provavelmente "
+                "digitalizado. OCR nao conseguiu extrair texto suficiente.")
+        else:
+            issues.append(
+                "Contagem de palavras muito baixa -- documento provavelmente "
+                "digitalizado (imagem). Instalar Tesseract OCR para extrair texto.")
+        score = "FAIL"
+    elif ocr_count > 0:
+        issues.append(
+            f"{ocr_count} pagina(s) digitalizada(s) processada(s) por OCR. "
+            "Verificar qualidade do texto extraido.")
+        score = "WARN"
+
+    if re.search(r'\d{12,}', md):
+        issues.append("String de digitos longa detectada -- colunas de tabela podem ter fundido. Verificar coordenadas.")
+        score = score if score == "FAIL" else "WARN"
+    if md.count("\n\n\n\n") > 5:
+        issues.append("Linhas em branco excessivas -- possivel artefacto de layout multi-coluna.")
+        score = score if score == "FAIL" else "WARN"
+
+    table_rows = max(0, sum(1 for l in md.splitlines() if l.strip().startswith("|")) - 1)
+    coords     = len(re.findall(r'\b-?\d{1,3}\.\d{3,}\b|\b\d{1,3}[°]\s*\d{1,2}[\'′]', md))
+    dois       = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', md)))
+
+    return {"score": score, "issues": issues,
+            "words": words, "table_rows": table_rows, "coords": coords,
+            "dois": dois}
+
+
+def chunk_document(md: str, chunk_tokens: int = 1000, overlap_tokens: int = 200) -> list[dict]:
+    """
+    Section-aware chunker optimised for small LLM retrieval (3B models).
+
+    Key behaviours:
+    - Tracks heading hierarchy; prepends heading breadcrumb to chunks that
+      don't start with a heading so every chunk is self-contained
+    - Prefers splitting BEFORE headings (natural section boundaries)
+    - Avoids splitting inside table blocks (caption + header + data rows)
+    - Falls back to paragraph boundaries, then hard character split
+
+    Token estimation: 1 token ~ 4 characters.
+
+    Returns list of dicts: text, tok_est, char_start, warnings.
+    """
+    HEADING_RE = re.compile(r'^#{1,4}\s+')
+    COORD_RE   = re.compile(r'\b-?\d{1,3}\.\d{3,}\b|\b\d{1,3}[°]\s*\d{1,2}[\'′]')
+
+    chunk_chars   = chunk_tokens   * 4
+    overlap_chars = overlap_tokens * 4
+
+    # ── Build blocks: headings, paragraphs, table groups ──
+    # A "block" is an atomic unit that we try not to split.
+    blocks = []
+    lines  = md.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+
+        # Heading block (single line)
+        if HEADING_RE.match(line):
+            blocks.append(line)
+            i += 1
+            continue
+
+        # Table block: collect all contiguous | lines (+ preceding context comment)
+        if line.strip().startswith("|") or line.strip().startswith("<!-- context:"):
+            table_block = ""
+            while i < len(lines) and (
+                lines[i].strip().startswith("|")
+                or lines[i].strip().startswith("<!-- context:")
+                or lines[i].strip().startswith("|---")
+                or lines[i].strip() == ""
+            ):
+                table_block += lines[i]
+                i += 1
+                # Stop on double blank after table content
+                if (lines[i - 1].strip() == ""
+                        and i < len(lines)
+                        and not lines[i].strip().startswith("|")
+                        and not lines[i].strip().startswith("<!-- context:")):
+                    break
+            blocks.append(table_block)
+            continue
+
+        # Regular paragraph: collect until double newline or heading
+        para = ""
+        while i < len(lines):
+            if HEADING_RE.match(lines[i]):
+                break
+            if lines[i].strip().startswith("|"):
+                break
+            para += lines[i]
+            i += 1
+            # Paragraph ends at double newline
+            if para.endswith("\n\n"):
+                break
+        if para:
+            blocks.append(para)
+
+    # ── Track headings and build chunks ──
+    headings    = {}      # level -> text
+    chunks      = []
+    buf         = ""
+    buf_start   = 0
+    char_cursor = 0
+    buf_has_heading = False
+
+    def _heading_breadcrumb() -> str:
+        if not headings:
+            return ""
+        return "<!-- section: " + " > ".join(
+            headings[k] for k in sorted(headings)
+        ) + " -->\n"
+
+    def _emit():
+        nonlocal buf, buf_start, buf_has_heading
+        if not buf.strip():
+            return
+        # Prepend heading breadcrumb if chunk doesn't start with a heading
+        text = buf
+        if not buf_has_heading and headings:
+            text = _heading_breadcrumb() + text
+        chunks.append({
+            "text":      text,
+            "tok_est":   max(1, len(text) // 4),
+            "char_start": buf_start,
+            "warnings":  [],
+        })
+        buf = ""
+        buf_has_heading = False
+
+    for block in blocks:
+        is_heading = HEADING_RE.match(block)
+
+        # Update heading state
+        if is_heading:
+            m = re.match(r'^(#{1,4})\s+(.+)', block)
+            if m:
+                level = len(m.group(1))
+                headings[level] = m.group(2).strip()
+                for k in list(headings):
+                    if k > level:
+                        del headings[k]
+
+        # Prefer splitting BEFORE headings (natural section boundary)
+        if is_heading and buf.strip() and len(buf) > overlap_chars:
+            _emit()
+            overlap_text = buf[-overlap_chars:] if len(buf) > overlap_chars else buf
+            buf = overlap_text
+            buf_start = char_cursor - len(overlap_text)
+
+        # Would this block overflow the chunk?
+        if len(buf) + len(block) > chunk_chars and buf.strip():
+            _emit()
+            overlap_text = buf[-overlap_chars:] if len(buf) > overlap_chars else buf
+            buf = overlap_text
+            buf_start = char_cursor - len(overlap_text)
+
+        if is_heading:
+            buf_has_heading = True
+        buf += block
+        char_cursor += len(block)
+
+    _emit()
+
+    # ── Annotate warnings ──
+    BORDER = overlap_chars
+
+    for i, chunk in enumerate(chunks[:-1]):
+        tail = chunk["text"][-BORDER:]
+        head = chunks[i + 1]["text"][:BORDER]
+
+        tail_lines = tail.splitlines()
+        in_table_at_end = (
+            any(l.strip().startswith("|") for l in tail_lines[-4:])
+            and not tail.rstrip().endswith("\n\n")
+        )
+        if in_table_at_end:
+            chunk["warnings"].append(
+                "CORTE DE TABELA -- esta tabela continua no proximo chunk. "
+                "O LLM pode nao ver todas as linhas numa unica query."
+            )
+
+        if COORD_RE.search(tail) or COORD_RE.search(head):
+            chunk["warnings"].append(
+                "COORDENADA PROXIMA DO LIMITE DO CHUNK -- valor pode estar "
+                "separado do seu identificador de furo no chunk seguinte."
+            )
+
+    return chunks
+
+
+def build_zip(results: list) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for r in results:
+            zf.writestr(r["stem"] + ".md", r["md"])
+    return buf.getvalue()
+
+
+# ── Session state ──────────────────────────────────────────────────────────────
+if "cache" not in st.session_state:
+    st.session_state.cache = {}
+
+
+# ── Top bar ────────────────────────────────────────────────────────────────────
+_tess_status = (
+    "<span style='color:#00cc88;'>&#9679;</span> TESSERACT OCR"
+    if TESSERACT else
+    "<span style='color:#5a7080;'>&#9675;</span> SEM OCR"
+)
+st.markdown(f"""
+<div class="topbar">
+    <div class="topbar-left">
+        <div class="topbar-bar"></div>
+        <div>
+            <div class="topbar-sub">PanAfGeo+</div>
+            <div class="topbar-title">PDF &rarr; Markdown Converter</div>
+        </div>
+    </div>
+    <div class="topbar-meta">
+        WP6 &ndash; Gestao de Informacao Geocientifica<br>
+        Maputo &middot; Abril 2026<br>
+        {_tess_status}
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+
+# ── Upload section ─────────────────────────────────────────────────────────────
+st.markdown("""
+<div class="sec">
+    <div class="sec-dot" style="background:#00e5cc;"></div>
+    <span class="sec-sub">Entrada</span>
+    <span class="sec-title" style="color:#00e5cc;">Carregar Documentos</span>
+</div>
+""", unsafe_allow_html=True)
+
+col_up, col_info = st.columns([3, 1])
+with col_up:
+    uploaded = st.file_uploader(
+        "Seleccionar PDFs",
+        type=["pdf"],
+        accept_multiple_files=True,
+    )
+with col_info:
+    _scan_note = (
+        "PDFs digitalizados: OCR automatico (Tesseract)."
+        if TESSERACT else
+        "PDFs digitalizados: instalar Tesseract para OCR."
+    )
+    st.markdown(f"""
+<div style="padding:0.75rem 0.5rem; font-size:0.72rem; color:#5a7080; line-height:1.9;">
+    <b style="color:#f0a500;">PORQUE CONVERTER</b><br>
+    PDFs em bruto produzem texto distorcido<br>
+    em LLMs locais. Este conversor extrai texto<br>
+    limpo + tabelas prontos para AnythingLLM.<br><br>
+    <b style="color:#ff4455;">LIMITACOES</b><br>
+    {_scan_note}<br>
+    Coordenadas em figuras nao sao detectadas.<br>
+    Verificar sempre o output antes dos exercicios.
+</div>
+""", unsafe_allow_html=True)
+
+_strategy_labels = {
+    "lines_strict": "Rigoroso (tabelas com bordas visiveis)",
+    "lines":        "Flexivel (tabelas com ou sem bordas)",
+    "text":         "Texto (tabelas sem bordas, baseado em alinhamento)",
+}
+_col_opt1, _col_opt2 = st.columns([1, 3])
+with _col_opt1:
+    table_strategy = st.selectbox(
+        "Estrategia de tabelas",
+        options=list(_strategy_labels.keys()),
+        format_func=lambda k: _strategy_labels[k],
+        index=0,
+        help="Controla como o conversor detecta tabelas no PDF. "
+             "Usar 'Flexivel' se tabelas aparecem mal formatadas.",
+    )
+
+if not uploaded:
+    st.markdown("""
+<div style="padding:2rem; text-align:center; font-size:0.72rem; color:#1e2d3d; letter-spacing:3px; text-transform:uppercase;">
+    Nenhum ficheiro seleccionado
+</div>
+""", unsafe_allow_html=True)
+    st.stop()
+
+
+# ── Convert new files ──────────────────────────────────────────────────────────
+new = [f for f in uploaded if f.name not in st.session_state.cache]
+if new:
+    bar = st.progress(0, text="A converter...")
+    for i, f in enumerate(new):
+        bar.progress(i / len(new), text=f"A converter: {f.name}")
+        try:
+            md, clean_stats, metadata = convert_pdf(f.read(), table_strategy=table_strategy)
+            st.session_state.cache[f.name] = {
+                "stem": pathlib.Path(f.name).stem, "md": md,
+                "qc": quality_check(md), "clean": clean_stats,
+                "meta": metadata, "error": None,
+            }
+        except Exception as e:
+            st.session_state.cache[f.name] = {
+                "stem": pathlib.Path(f.name).stem, "md": "",
+                "qc": None, "clean": None, "error": str(e),
+            }
+    bar.progress(1.0, text="Concluido")
+    time.sleep(0.35)
+    bar.empty()
+
+active = {k: v for k, v in st.session_state.cache.items()
+          if k in {f.name for f in uploaded}}
+
+
+# ── Metrics ────────────────────────────────────────────────────────────────────
+st.markdown("""
+<div class="sec">
+    <div class="sec-dot" style="background:#f0a500;"></div>
+    <span class="sec-sub">Resumo</span>
+    <span class="sec-title" style="color:#f0a500;">Estado da Conversao</span>
+</div>
+""", unsafe_allow_html=True)
+
+n_ok   = sum(1 for r in active.values() if r["qc"] and r["qc"]["score"] == "GOOD")
+n_warn = sum(1 for r in active.values() if r["qc"] and r["qc"]["score"] == "WARN")
+n_fail = sum(1 for r in active.values() if r["error"] or (r["qc"] and r["qc"]["score"] == "FAIL"))
+tw     = sum(r["qc"]["words"]      for r in active.values() if r["qc"])
+tt     = sum(r["qc"]["table_rows"] for r in active.values() if r["qc"])
+tc     = sum(r["qc"]["coords"]     for r in active.values() if r["qc"])
+
+st.markdown(f"""
+<div class="metrics">
+    <div class="mc"><div class="mc-label">Ficheiros</div><div class="mc-value y">{len(active)}</div></div>
+    <div class="mc"><div class="mc-label">Limpos</div><div class="mc-value g">{n_ok}</div></div>
+    <div class="mc"><div class="mc-label">Avisos</div><div class="mc-value y">{n_warn}</div></div>
+    <div class="mc"><div class="mc-label">Falhas</div><div class="mc-value r">{n_fail}</div></div>
+    <div class="mc"><div class="mc-label">Palavras</div><div class="mc-value">{tw:,}</div></div>
+    <div class="mc"><div class="mc-label">Linhas Tabela</div><div class="mc-value c">{tt}</div></div>
+    <div class="mc"><div class="mc-label">Coord. Detectadas</div><div class="mc-value c">{tc}</div></div>
+</div>
+""", unsafe_allow_html=True)
+
+
+# ── Batch download ─────────────────────────────────────────────────────────────
+good = [r for r in active.values() if r["md"]]
+if len(good) > 1:
+    st.markdown("""
+<div class="sec">
+    <div class="sec-dot" style="background:#00e5cc;"></div>
+    <span class="sec-sub">Exportar</span>
+    <span class="sec-title" style="color:#00e5cc;">Download Todos</span>
+</div>
+""", unsafe_allow_html=True)
+    col_z, _ = st.columns([1, 3])
+    with col_z:
+        st.markdown("<div style='padding:0 2rem;'>", unsafe_allow_html=True)
+        st.download_button(
+            label=f"DOWNLOAD ZIP  ({len(good)} ficheiros)",
+            data=build_zip(good),
+            file_name="panafgeo_markdown.zip",
+            mime="application/zip",
+            use_container_width=True,
+        )
+        st.markdown("</div>", unsafe_allow_html=True)
+
+
+# ── Per-file results ───────────────────────────────────────────────────────────
+st.markdown("""
+<div class="sec">
+    <div class="sec-dot" style="background:#f0a500;"></div>
+    <span class="sec-sub">Resultados</span>
+    <span class="sec-title" style="color:#f0a500;">Ficheiros Convertidos</span>
+</div>
+""", unsafe_allow_html=True)
+
+BADGE_HTML = {
+    "GOOD": "<span class='badge ok'>LIMPO</span>",
+    "WARN": "<span class='badge warn'>AVISO</span>",
+    "FAIL": "<span class='badge fail'>FALHA</span>",
+}
+
+for fname, r in active.items():
+    qc    = r["qc"]
+    cs    = r.get("clean")
+    badge = BADGE_HTML.get(qc["score"], "") if qc else "<span class='badge fail'>ERRO</span>"
+    wdisp = f"{qc['words']:,}"   if qc else "—"
+    tdisp = str(qc["table_rows"]) if qc else "—"
+    cdisp = str(qc["coords"])     if qc else "—"
+
+    # Cleaning stats line
+    clean_info = ""
+    if cs:
+        orig = cs["original_lines"]
+        now  = cs["cleaned_lines"]
+        removed = cs["lines_removed"]
+        if removed > 0:
+            pct = round(100 * removed / max(orig, 1))
+            clean_info += f"{orig} &rarr; {now} linhas (-{pct}%)"
+        if cs.get("br_cleaned", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['br_cleaned']} celulas de tabela limpas"
+        if cs.get("tables_annotated", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['tables_annotated']} tabelas contextualizadas"
+        if cs.get("headings_injected", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['headings_injected']} marcadores de seccao injectados"
+        if cs.get("chunk_markers", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['chunk_markers']} pontos de corte (---) inseridos"
+        if cs.get("ocr_pages", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['ocr_pages']} paginas OCR processadas"
+        if cs.get("hyphens_fixed", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['hyphens_fixed']} hifenizacoes reparadas"
+        if cs.get("has_bibliography"):
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += "bibliografia detectada"
+        if cs.get("dois"):
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{len(cs['dois'])} DOI(s) encontrado(s)"
+
+    # Metadata line
+    meta = r.get("meta", {})
+    meta_info = ""
+    if meta:
+        title = meta.get("title") or meta.get("title_heuristic", "")
+        if title:
+            meta_info += f"<b>{title[:80]}</b>"
+        if meta.get("author"):
+            if meta_info:
+                meta_info += " &middot; "
+            meta_info += meta["author"][:60]
+        if meta.get("page_count"):
+            if meta_info:
+                meta_info += " &middot; "
+            meta_info += f"{meta['page_count']} pags"
+
+    st.markdown(f"""
+<div class="frow">
+    <span class="frow-name">{fname}</span>
+    <div class="frow-stats">
+        <div class="fstat"><div class="fstat-l">Palavras</div><div class="fstat-v">{wdisp}</div></div>
+        <div class="fstat"><div class="fstat-l">Tabelas</div><div class="fstat-v">{tdisp}</div></div>
+        <div class="fstat"><div class="fstat-l">Coords</div><div class="fstat-v">{cdisp}</div></div>
+    </div>
+    {badge}
+</div>
+""", unsafe_allow_html=True)
+
+    if meta_info:
+        st.markdown(f"""
+<div style="padding:0.2rem 2rem; font-size:0.68rem; color:#c8d0d9; letter-spacing:1px;">
+    {meta_info}
+</div>""", unsafe_allow_html=True)
+
+    if clean_info:
+        st.markdown(f"""
+<div style="padding:0.2rem 2rem; font-size:0.68rem; color:#5a7080; letter-spacing:1px;">
+    LIMPEZA: {clean_info}
+</div>""", unsafe_allow_html=True)
+
+    if r["error"]:
+        st.markdown(f"<div class='issue f'>&#10005; Erro: {r['error']}</div>", unsafe_allow_html=True)
+        continue
+
+    if qc and qc["issues"]:
+        for issue in qc["issues"]:
+            cls  = "f" if qc["score"] == "FAIL" else "w"
+            icon = "&#10005;" if qc["score"] == "FAIL" else "&#9650;"
+            st.markdown(f"<div class='issue {cls}'>{icon}&nbsp; {issue}</div>", unsafe_allow_html=True)
+
+    col_btn, col_hint = st.columns([1, 3])
+    with col_btn:
+        st.markdown("<div style='padding:0.4rem 2rem 0 2rem;'>", unsafe_allow_html=True)
+        st.download_button(
+            label=f"DOWNLOAD  {r['stem']}.md",
+            data=r["md"].encode("utf-8"),
+            file_name=r["stem"] + ".md",
+            mime="text/markdown",
+            key=f"dl_{fname}",
+            use_container_width=True,
+        )
+        st.markdown("</div>", unsafe_allow_html=True)
+    with col_hint:
+        st.markdown(f"""
+<div style="padding:0.5rem 0; font-size:0.68rem; color:#5a7080; letter-spacing:1px;">
+    {len(r['md']):,} caracteres &middot; Pronto para AnythingLLM workspace
+</div>""", unsafe_allow_html=True)
+
+    with st.expander("PREVIEW MARKDOWN", expanded=False):
+        st.code(r["md"][:3000], language="markdown")
+        if len(r["md"]) > 3000:
+            st.caption(f"... mais {len(r['md'])-3000:,} caracteres nao mostrados")
+
+    # ── Chunk preview ──────────────────────────────────────────────────────────
+    chunks = chunk_document(r["md"])
+    n_warn_chunks = sum(1 for c in chunks if c["warnings"])
+    n_with_ctx = sum(1 for c in chunks if "<!-- section:" in c["text"])
+    warn_label = (
+        f"<span class='badge fail'>{n_warn_chunks} AVISOS DE CORTE</span>"
+        if n_warn_chunks else
+        "<span class='badge ok'>SEM CORTES CRITICOS</span>"
+    )
+
+    with st.expander(f"CHUNKS RAG  --  AnythingLLM  (1000 tok / 200 overlap)", expanded=False):
+        st.markdown(f"""
+<div class="chunk-summary">
+    <span><b>{len(chunks)}</b> chunks</span>
+    <span>tok. medio: <b>{sum(c['tok_est'] for c in chunks)//max(len(chunks),1)}</b></span>
+    <span>tok. total est.: <b>{sum(c['tok_est'] for c in chunks):,}</b></span>
+    <span><b>{n_with_ctx}</b>/{len(chunks)} com contexto de seccao</span>
+    <span>{warn_label}</span>
+</div>
+""", unsafe_allow_html=True)
+
+        st.markdown("""
+<div style="padding:0.4rem 2rem; font-size:0.68rem; color:#5a7080; letter-spacing:1px; border-bottom:1px solid #1e2d3d;">
+    DICA MODELO 3B: No AnythingLLM, usar <b style="color:#f0a500;">500 tokens por chunk</b> e
+    <b style="color:#f0a500;">100 de overlap</b> para modelos pequenos (phi3.5, llama 3.2 3B).
+    Chunks menores = respostas mais focadas e rapidas.<br>
+    SEPARADOR: Este ficheiro contem marcadores <b style="color:#00e5cc;">---</b> nos pontos de corte optimos.
+    No AnythingLLM, configurar o separador de chunks para <b style="color:#00e5cc;">---</b> para resultados ideais.
+</div>
+""", unsafe_allow_html=True)
+
+        if n_warn_chunks:
+            st.markdown("""
+<div class="issue w" style="margin:0 0 0.5rem 0;">
+    &#9650;&nbsp; Chunks marcados abaixo podem causar respostas incompletas do LLM.
+    Uma query sobre uma coordenada ou tabela cortada pode devolver apenas metade da informacao.
+    Considere ajustar os separadores no documento fonte ou reformatar as tabelas afectadas.
+</div>
+""", unsafe_allow_html=True)
+
+        cards_html = '<div class="chunk-grid">'
+        for i, chunk in enumerate(chunks):
+            has_split = any("CORTE DE TABELA"  in w for w in chunk["warnings"])
+            has_coord = any("COORDENADA"       in w for w in chunk["warnings"])
+            card_cls  = "split" if has_split else ("coord" if has_coord else "")
+
+            warn_badges = ""
+            for w in chunk["warnings"]:
+                if "CORTE DE TABELA" in w:
+                    warn_badges += "<span class='badge fail'>TABELA</span>"
+                if "COORDENADA" in w:
+                    warn_badges += "<span class='badge warn'>COORD</span>"
+
+            # Escape HTML entities in preview text
+            preview = chunk["text"][:400].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            cards_html += f"""
+<div class="chunk-card {card_cls}">
+    <div class="chunk-head">
+        <span class="chunk-num">CHUNK {i+1:02d}</span>
+        <span class="chunk-tok">~{chunk['tok_est']} tokens</span>
+        <div class="chunk-warn">{warn_badges}</div>
+    </div>
+    <div class="chunk-body">{preview}</div>
+</div>"""
+
+        cards_html += "</div>"
+        st.markdown(cards_html, unsafe_allow_html=True)
+
+        if n_warn_chunks:
+            st.markdown("**Detalhes dos avisos:**")
+            for i, chunk in enumerate(chunks):
+                for w in chunk["warnings"]:
+                    st.markdown(
+                        f"<div class='issue {'f' if 'TABELA' in w else 'w'}'>"
+                        f"Chunk {i+1:02d} &mdash; {w}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+    st.markdown("<div class='gap'></div>", unsafe_allow_html=True)
+
+
+# ── Footer ─────────────────────────────────────────────────────────────────────
+st.markdown("""
+<div class="foot">
+    <span>PanAfGeo+ &middot; WP6 &ndash; Gestao de Informacao Geocientifica &middot; Maputo, Abril 2026</span>
+    <span>Pedro Goncalves &amp; Alain Francke &middot; LNEG, Portugal &middot; Maputo, Mocambique</span>
+</div>
+""", unsafe_allow_html=True)
