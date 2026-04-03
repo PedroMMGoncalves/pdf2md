@@ -324,6 +324,36 @@ def repair_hyphenation(md: str) -> tuple[str, int]:
     return fixed, count
 
 
+def normalize_unicode(md: str) -> tuple[str, int]:
+    """Normalize typographic Unicode characters to ASCII equivalents.
+
+    Small LLMs tokenize smart quotes, en dashes, and curly apostrophes
+    as multi-byte rare tokens. Replacing them with plain ASCII saves tokens
+    and improves tokenization consistency.
+
+    Returns (normalized_md, replacements_count).
+    """
+    replacements = {
+        "\u201c": '"',   # " left double quote
+        "\u201d": '"',   # " right double quote
+        "\u2018": "'",   # ' left single quote
+        "\u2019": "'",   # ' right single quote (also used as minute symbol)
+        "\u2013": "-",   # – en dash
+        "\u2014": "-",   # — em dash
+        "\u2026": "...", # … ellipsis
+        "\u00a0": " ",   # non-breaking space
+        "\u200b": "",    # zero-width space
+        "\u00ad": "",    # soft hyphen
+    }
+    count = 0
+    for old, new in replacements.items():
+        n = md.count(old)
+        if n:
+            md = md.replace(old, new)
+            count += n
+    return md, count
+
+
 def extract_metadata(pdf_bytes: bytes) -> dict:
     """Extract PDF metadata + heuristic title from first page font sizes."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -753,6 +783,127 @@ def inject_table_context(md: str) -> tuple[str, int]:
         result.append(line)
 
     return "\n".join(result), tables_annotated
+
+
+def merge_continuation_tables(md: str) -> tuple[str, int]:
+    """Merge multi-page table continuations into a single table block.
+
+    PDFs split long tables across pages, producing patterns like:
+        Table 13. Sediment sample list...
+        |Header|...|
+        |---|---|
+        |data|...|
+
+        Table 13. Continuation
+        |Header|...|      <-- redundant header
+        |---|---|
+        |data|...|         <-- these rows belong to the original Table 13
+
+    This function detects "Continuation" tables, strips their redundant
+    headers, and appends their data rows to the parent table.
+
+    Returns (modified_md, tables_merged).
+    """
+    CONT_RE = re.compile(
+        r'^(?:\*\*)?Table\s+(\d+)[.:]\*?\*?\s*Continuation\s*$',
+        re.IGNORECASE,
+    )
+    PARENT_RE = re.compile(
+        r'^(?:\*\*)?Table\s+(\d+)[.:]\*?\*?\s+\S',
+        re.IGNORECASE,
+    )
+    PIPE_RE = re.compile(r'^\s*\|')
+    SEP_RE = re.compile(r'^[\s|:-]+$')
+
+    lines = md.splitlines()
+    # Pass 1: find parent table locations (last | row index for each table number)
+    parent_end = {}  # table_num -> index of last pipe row
+    i = 0
+    while i < len(lines):
+        m = PARENT_RE.match(lines[i])
+        if m and not CONT_RE.match(lines[i]):
+            table_num = m.group(1)
+            # Scan forward to find the end of this table block
+            j = i + 1
+            last_pipe = -1
+            while j < len(lines):
+                if PIPE_RE.match(lines[j]):
+                    last_pipe = j
+                elif lines[j].strip() and not PIPE_RE.match(lines[j]):
+                    break
+                j += 1
+            if last_pipe > 0:
+                parent_end[table_num] = last_pipe
+        i += 1
+
+    # Pass 2: collect continuation data rows and mark lines for removal
+    remove = set()
+    insert_at = {}  # parent_last_pipe -> list of data rows to append
+    i = 0
+    while i < len(lines):
+        m = CONT_RE.match(lines[i])
+        if m:
+            table_num = m.group(1)
+            cont_start = i
+            remove.add(i)  # remove "Table N. Continuation" line
+
+            # Skip blanks between title and table
+            j = i + 1
+            while j < len(lines) and lines[j].strip() == "":
+                remove.add(j)
+                j += 1
+
+            # Collect pipe rows, skip header+separator (first 2 pipe rows)
+            pipe_rows = []
+            while j < len(lines) and PIPE_RE.match(lines[j]):
+                pipe_rows.append((j, lines[j]))
+                j += 1
+
+            if len(pipe_rows) >= 3 and SEP_RE.match(pipe_rows[1][1]):
+                # Has header + separator + data: skip first 2 rows
+                for idx, _ in pipe_rows[:2]:
+                    remove.add(idx)
+                data_rows = [row for idx, row in pipe_rows[2:]]
+            elif len(pipe_rows) >= 2 and SEP_RE.match(pipe_rows[0][1]):
+                # Starts with separator (no header): skip separator
+                remove.add(pipe_rows[0][0])
+                data_rows = [row for idx, row in pipe_rows[1:]]
+            else:
+                # No clear header/separator: keep all rows as data
+                data_rows = [row for idx, row in pipe_rows]
+
+            # Mark continuation data rows for removal from original position
+            for idx, row in pipe_rows[2:] if len(pipe_rows) >= 3 and SEP_RE.match(pipe_rows[1][1]) else pipe_rows:
+                remove.add(idx)
+
+            # Track where to insert (at the parent table's last pipe row)
+            if table_num in parent_end:
+                target = parent_end[table_num]
+                if target not in insert_at:
+                    insert_at[target] = []
+                insert_at[target].extend(data_rows)
+                # Update parent_end to the new logical end
+                parent_end[table_num] = target  # stays same; rows appended after
+
+            i = j
+            continue
+        i += 1
+
+    if not insert_at:
+        return md, 0
+
+    # Pass 3: rebuild the document
+    result = []
+    for i, line in enumerate(lines):
+        if i in remove:
+            continue
+        result.append(line)
+        if i in insert_at:
+            for row in insert_at[i]:
+                result.append(row)
+
+    tables_merged = len(insert_at)
+    return "\n".join(result), tables_merged
 
 
 def linearize_tables(md: str) -> tuple[str, int]:
@@ -1251,8 +1402,14 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict",
     # --- Hyphenation repair ---
     md, hyphens_fixed = repair_hyphenation(md)
 
+    # --- Unicode normalization (always runs) ---
+    md, unicode_replaced = normalize_unicode(md)
+
     # --- Standard cleaning pipeline (always runs) ---
     md, clean_stats = clean_markdown(md)
+
+    # --- Table merging (always runs -- fixes multi-page splits) ---
+    md, tables_merged = merge_continuation_tables(md)
 
     # --- RAG-specific passes ---
     abbrevs_expanded = 0
@@ -1276,6 +1433,8 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict",
     else:
         md = protect_tables(md)
 
+    clean_stats["unicode_replaced"] = unicode_replaced
+    clean_stats["tables_merged"] = tables_merged
     clean_stats["tables_annotated"] = tables_annotated
     clean_stats["tables_linearized"] = tables_linearized
     clean_stats["headings_injected"] = headings_injected
@@ -1310,8 +1469,14 @@ def convert_docx(docx_bytes: bytes, rag: bool = True) -> tuple[str, dict, dict]:
     # --- Hyphenation repair ---
     md, hyphens_fixed = repair_hyphenation(md)
 
+    # --- Unicode normalization (always runs) ---
+    md, unicode_replaced = normalize_unicode(md)
+
     # --- Standard cleaning pipeline (always runs) ---
     md, clean_stats = clean_markdown(md)
+
+    # --- Table merging (always runs -- fixes multi-page splits) ---
+    md, tables_merged = merge_continuation_tables(md)
 
     # --- RAG-specific passes ---
     abbrevs_expanded = 0
@@ -1335,6 +1500,8 @@ def convert_docx(docx_bytes: bytes, rag: bool = True) -> tuple[str, dict, dict]:
     else:
         md = protect_tables(md)
 
+    clean_stats["unicode_replaced"] = unicode_replaced
+    clean_stats["tables_merged"] = tables_merged
     clean_stats["tables_annotated"] = tables_annotated
     clean_stats["tables_linearized"] = tables_linearized
     clean_stats["headings_injected"] = headings_injected
@@ -1844,6 +2011,14 @@ for fname, r in active.items():
             if clean_info:
                 clean_info += " &middot; "
             clean_info += f"{cs['hyphens_fixed']} hifenizacoes reparadas"
+        if cs.get("unicode_replaced", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['unicode_replaced']} caracteres Unicode normalizados"
+        if cs.get("tables_merged", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['tables_merged']} tabelas continuadas fundidas"
         if cs.get("abbrevs_expanded", 0) > 0:
             if clean_info:
                 clean_info += " &middot; "
