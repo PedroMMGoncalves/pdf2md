@@ -646,6 +646,84 @@ def clean_markdown(md: str) -> tuple[str, dict]:
     return cleaned, stats
 
 
+def strip_formatting(md: str) -> str:
+    """Strip bold/italic markers from non-heading lines to save tokens.
+    Small LLMs don't render markdown -- **bold** is 4 wasted chars."""
+    lines = md.splitlines()
+    result = []
+    for line in lines:
+        if not line.strip().startswith("#"):
+            line = re.sub(r'\*\*(.+?)\*\*', r'\1', line)
+            line = re.sub(r'(?<!\w)_(.+?)_(?!\w)', r'\1', line)
+        result.append(line)
+    return "\n".join(result)
+
+
+def expand_abbreviations(md: str) -> tuple[str, int]:
+    """Detect abbreviation definitions and expand subsequent uses.
+
+    Finds patterns like "Rock Quality Designation (RQD)" and expands later
+    solo occurrences of "RQD" to "Rock Quality Designation (RQD)".
+    Improves retrieval by small embedding models that match on full words
+    but fail on abbreviations.
+
+    Returns (modified_md, abbreviations_expanded).
+    """
+    # Step 1: Find definitions -- "Full Name (ABBR)" pattern
+    DEF_RE = re.compile(
+        r'((?:[A-Z][a-z]+\s+){1,5})'   # 1-5 capitalized words
+        r'\(([A-Z]{2,6})\)'             # (ABBR) -- 2-6 uppercase letters
+    )
+    glossary = {}
+    for m in DEF_RE.finditer(md):
+        full_name = m.group(1).strip()
+        abbr = m.group(2)
+        if abbr not in glossary:
+            glossary[abbr] = full_name
+
+    if not glossary:
+        return md, 0
+
+    # Step 2: Count occurrences -- only expand if abbreviation appears 2+ times
+    expanded_count = 0
+    for abbr, full_name in list(glossary.items()):
+        # Count solo occurrences (not already preceded by full name)
+        solo_re = re.compile(
+            r'(?<!' + re.escape(full_name[-1]) + r'\s\()'
+            r'\b' + re.escape(abbr) + r'\b'
+            r'(?!\))'
+        )
+        occurrences = solo_re.findall(md)
+        if len(occurrences) < 2:
+            del glossary[abbr]
+
+    # Step 3: Expand solo abbreviations in prose (not in headings or tables)
+    lines = md.splitlines()
+    result = []
+    for line in lines:
+        stripped = line.strip()
+        # Skip headings, tables, and context markers
+        if (stripped.startswith("#") or stripped.startswith("|")
+                or stripped.startswith("[Section:") or stripped.startswith("[Table")
+                or stripped.startswith("[Document:") or stripped.startswith("[Key Data")):
+            result.append(line)
+            continue
+        for abbr, full_name in glossary.items():
+            # Replace solo abbreviation (not already part of "Full Name (ABBR)")
+            pattern = re.compile(
+                r'(?<!\()\b' + re.escape(abbr) + r'\b(?!\))'
+            )
+            # Only replace if this line doesn't already contain the definition
+            if f"{full_name} ({abbr})" not in line:
+                new_line = pattern.sub(f"{full_name} ({abbr})", line)
+                if new_line != line:
+                    expanded_count += new_line.count(f"{full_name} ({abbr})") - line.count(f"{full_name} ({abbr})")
+                    line = new_line
+        result.append(line)
+
+    return "\n".join(result), expanded_count
+
+
 def inject_table_context(md: str) -> tuple[str, int]:
     """
     Detects table titles (**Table N:** or **Table N.**) and injects the title
@@ -681,12 +759,13 @@ def linearize_tables(md: str) -> tuple[str, int]:
     """
     Convert Markdown tables into natural-language text for RAG retrieval.
 
-    Three-tier strategy based on table classification:
-    - SUMMARY tables (<10 data rows): NL text only (no raw table,
-      no comparison paragraphs) for dense, non-redundant chunks
+    Four-tier strategy based on table classification:
+    - SUMMARY tables (<10 data rows): compact NL text only (no raw table)
+      using colon format for token efficiency with small LLMs
     - DESCRIPTIVE tables (10-30 rows): short NL summary of column headers
       and row count only, plus the original table
-    - LARGE tables (>30 rows) and TOC tables: kept as-is
+    - LARGE tables (>30 rows): descriptive summary, raw table dropped
+    - TOC tables: dropped entirely
 
     Returns (modified_md, tables_linearized).
     """
@@ -757,10 +836,10 @@ def linearize_tables(md: str) -> tuple[str, int]:
                         and n_rows >= 1 and len(headers) >= 2):
 
                     if n_rows <= SUMMARY_MAX:
-                        # === SUMMARY TABLE: NL linearization only ===
+                        # === SUMMARY TABLE: compact NL linearization ===
                         skip_original = True
                         if first_header_empty and len(headers) > 2:
-                            # Transposed: entity-centric (one paragraph per column)
+                            # Transposed: entity-centric (one line per entity)
                             entity_names = headers[1:]
                             row_labels = []
                             for row in data_rows:
@@ -769,7 +848,7 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                 else:
                                     row_labels.append("")
                             for ei, entity in enumerate(entity_names):
-                                sentences = []
+                                pairs = []
                                 for ri, row in enumerate(data_rows):
                                     if not row or not row_labels[ri]:
                                         continue
@@ -777,16 +856,15 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                     if vi < len(row):
                                         val = BOLD_RE.sub(r'\1', row[vi]).strip()
                                         if val not in SKIP_VALUES:
-                                            sentences.append(
-                                                f"The {row_labels[ri].rstrip('.')} "
-                                                f"of {entity} is {val}."
+                                            pairs.append(
+                                                f"{row_labels[ri].rstrip('.')}: {val}"
                                             )
-                                if sentences:
-                                    result.append("")
-                                    result.append(" ".join(sentences))
-                                    result.append("")
+                                if pairs:
+                                    result.append(
+                                        f"{entity} -- {'. '.join(pairs)}."
+                                    )
                         else:
-                            # Standard: row-centric (one paragraph per row)
+                            # Standard: row-centric (one line per row)
                             for row in data_rows:
                                 if not row:
                                     continue
@@ -795,11 +873,9 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                     if ci < len(row):
                                         val = BOLD_RE.sub(r'\1', row[ci]).strip()
                                         if val not in SKIP_VALUES:
-                                            pairs.append(f"{header} is {val}")
+                                            pairs.append(f"{header}: {val}")
                                 if pairs:
-                                    result.append("")
                                     result.append(". ".join(pairs) + ".")
-                                    result.append("")
                         tables_linearized += 1
 
                     elif n_rows <= DESCRIPTIVE_MAX:
@@ -836,6 +912,34 @@ def linearize_tables(md: str) -> tuple[str, int]:
                         result.append("")
                         result.append(summary)
                         result.append("")
+                        tables_linearized += 1
+
+                    else:
+                        # === LARGE TABLE (>30 rows): summary + drop raw ===
+                        skip_original = True
+                        clean_headers = [h for h in headers if h.strip()]
+                        # Numeric range detection for key columns
+                        col_ranges = []
+                        for ci, header in enumerate(clean_headers[:6]):
+                            nums = []
+                            for row in data_rows:
+                                if ci < len(row):
+                                    v = BOLD_RE.sub(r'\1', row[ci]).strip()
+                                    try:
+                                        nums.append(float(v.replace(',', '')))
+                                    except ValueError:
+                                        pass
+                            if len(nums) >= 3:
+                                col_ranges.append(
+                                    f"{header}: {min(nums):.4g}--{max(nums):.4g}"
+                                )
+                        summary = (
+                            f"Large table with {n_rows} rows. "
+                            f"Columns: {', '.join(clean_headers)}."
+                        )
+                        if col_ranges:
+                            summary += " Ranges: " + ". ".join(col_ranges) + "."
+                        result.append(summary)
                         tables_linearized += 1
 
             # Append original table lines (skip in RAG mode for linearized summary tables)
@@ -877,7 +981,7 @@ def propagate_headings(md: str) -> tuple[str, int]:
     headings = {}          # level -> heading text
     chars_since = 0
     injections = 0
-    INTERVAL = 2000        # ~500 tokens between reminders
+    INTERVAL = 1200        # ~300 tokens -- matches small LLM chunk target
 
     def _clean_heading(text: str) -> str:
         """Strip bold/italic markdown from heading text for cleaner breadcrumbs."""
@@ -912,6 +1016,9 @@ def propagate_headings(md: str) -> tuple[str, int]:
 
         return list(dict.fromkeys(keywords))[:6]
 
+    active_entity = ""     # most recently mentioned identifier
+    prev_had_entity = False
+
     for i, line in enumerate(lines):
         m = heading_re.match(line)
         if m:
@@ -922,15 +1029,36 @@ def propagate_headings(md: str) -> tuple[str, int]:
             for k in list(headings):
                 if k > level:
                     del headings[k]
+            # Check if heading itself contains an entity
+            h_ids = KW_ID_RE.findall(heading_text)
+            if h_ids:
+                active_entity = h_ids[0]
             chars_since = 0
             result.append(line)
             continue
+
+        # Track active entity from prose lines
+        stripped = line.strip()
+        if stripped and not stripped.startswith("|") and not stripped.startswith("["):
+            line_ids = KW_ID_RE.findall(line)
+            if line_ids:
+                active_entity = line_ids[-1]  # last mentioned = most specific
+                prev_had_entity = True
+            elif prev_had_entity and stripped == "":
+                # Paragraph boundary: previous paragraph had entity, inject reference
+                if active_entity and headings:
+                    result.append(line)
+                    result.append(f"[Re: {active_entity}]")
+                    prev_had_entity = False
+                    chars_since += len(line) + 1
+                    injections += 1
+                    continue
 
         chars_since += len(line) + 1
 
         # At blank-line boundaries in long sections, inject heading context
         if (chars_since > INTERVAL and headings
-                and line.strip() == ""
+                and stripped == ""
                 and not line.startswith("|")):
             breadcrumb = " > ".join(
                 headings[k] for k in sorted(headings)
@@ -939,6 +1067,9 @@ def propagate_headings(md: str) -> tuple[str, int]:
             keywords = _extract_keywords(i + 1)
             if len(keywords) >= 2:
                 breadcrumb += " | " + ", ".join(keywords)
+            # Include active entity if not already in breadcrumb
+            if active_entity and active_entity not in breadcrumb:
+                breadcrumb += f" | {active_entity}"
             result.append(line)
             result.append(f"[Section: {breadcrumb}]")
             chars_since = 0
@@ -994,7 +1125,7 @@ def protect_tables(md: str) -> str:
     return "\n".join(result)
 
 
-def insert_chunk_markers(md: str, target_tokens: int = 500) -> tuple[str, int]:
+def insert_chunk_markers(md: str, target_tokens: int = 300) -> tuple[str, int]:
     """
     Inserts Markdown horizontal rules (---) at optimal split points so that
     AnythingLLM (or any chunker configured to split on ---) produces clean,
@@ -1071,9 +1202,11 @@ def insert_chunk_markers(md: str, target_tokens: int = 500) -> tuple[str, int]:
     return "\n".join(result), markers
 
 
-def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple[str, dict, dict]:
-    """Returns (md, cleaning_stats, metadata) with full pipeline including
-    OCR for scanned pages, hyphenation repair, and bibliography tagging."""
+def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict",
+                rag: bool = True, ocr: bool = True) -> tuple[str, dict, dict]:
+    """Returns (md, cleaning_stats, metadata) with full pipeline.
+    rag=True  -> small-LLM optimizations (linearize, strip, chunk, etc.)
+    ocr=True  -> Tesseract OCR for scanned pages (requires TESSERACT)."""
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
         tmp.write(pdf_bytes)
         tmp_path = tmp.name
@@ -1083,7 +1216,7 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
         # --- OCR pass for scanned pages ---
         ocr_pages = 0
         total_pages = 0
-        if TESSERACT:
+        if ocr and TESSERACT:
             doc = fitz.open(tmp_path)
             total_pages = len(doc)
             ocr_sections = []
@@ -1118,20 +1251,31 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     # --- Hyphenation repair ---
     md, hyphens_fixed = repair_hyphenation(md)
 
-    # --- Standard cleaning pipeline ---
+    # --- Standard cleaning pipeline (always runs) ---
     md, clean_stats = clean_markdown(md)
-    md = protect_tables(md)
-    md, tables_annotated = inject_table_context(md)
-    md, tables_linearized = linearize_tables(md)
-    md, headings_injected = propagate_headings(md)
 
-    # --- Bibliography detection (before key data so marker exists) ---
-    md, has_bibliography = detect_bibliography(md)
+    # --- RAG-specific passes ---
+    abbrevs_expanded = 0
+    tables_annotated = 0
+    tables_linearized = 0
+    headings_injected = 0
+    has_bibliography = False
+    key_data_stats = {}
+    chunk_markers = 0
 
-    # --- Key data extraction ---
-    md, key_data_stats = extract_key_data(md)
+    if rag:
+        md = strip_formatting(md)
+        md, abbrevs_expanded = expand_abbreviations(md)
+        md = protect_tables(md)
+        md, tables_annotated = inject_table_context(md)
+        md, tables_linearized = linearize_tables(md)
+        md, headings_injected = propagate_headings(md)
+        md, has_bibliography = detect_bibliography(md)
+        md, key_data_stats = extract_key_data(md)
+        md, chunk_markers = insert_chunk_markers(md)
+    else:
+        md = protect_tables(md)
 
-    md, chunk_markers = insert_chunk_markers(md)
     clean_stats["tables_annotated"] = tables_annotated
     clean_stats["tables_linearized"] = tables_linearized
     clean_stats["headings_injected"] = headings_injected
@@ -1142,6 +1286,7 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     clean_stats["has_bibliography"] = has_bibliography
     clean_stats["key_data_points"] = key_data_stats.get("key_data_points", 0)
     clean_stats["identifiers_detected"] = key_data_stats.get("identifiers_detected", 0)
+    clean_stats["abbrevs_expanded"] = abbrevs_expanded
     clean_stats["dois"] = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', md)))
 
     # --- Document metadata header ---
@@ -1154,9 +1299,10 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     return md, clean_stats, metadata
 
 
-def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
+def convert_docx(docx_bytes: bytes, rag: bool = True) -> tuple[str, dict, dict]:
     """Convert DOCX to Markdown via mammoth (DOCX->HTML) + markdownify (HTML->MD),
-    then run through the same cleaning pipeline as PDFs."""
+    then run through the same cleaning pipeline as PDFs.
+    rag=True  -> small-LLM optimizations."""
     result = mammoth.convert_to_html(io.BytesIO(docx_bytes))
     html = result.value
     md = html2md(html, heading_style="ATX", strip=["img"])
@@ -1164,20 +1310,31 @@ def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
     # --- Hyphenation repair ---
     md, hyphens_fixed = repair_hyphenation(md)
 
-    # --- Standard cleaning pipeline ---
+    # --- Standard cleaning pipeline (always runs) ---
     md, clean_stats = clean_markdown(md)
-    md = protect_tables(md)
-    md, tables_annotated = inject_table_context(md)
-    md, tables_linearized = linearize_tables(md)
-    md, headings_injected = propagate_headings(md)
 
-    # --- Bibliography detection (before key data so marker exists) ---
-    md, has_bibliography = detect_bibliography(md)
+    # --- RAG-specific passes ---
+    abbrevs_expanded = 0
+    tables_annotated = 0
+    tables_linearized = 0
+    headings_injected = 0
+    has_bibliography = False
+    key_data_stats = {}
+    chunk_markers = 0
 
-    # --- Key data extraction ---
-    md, key_data_stats = extract_key_data(md)
+    if rag:
+        md = strip_formatting(md)
+        md, abbrevs_expanded = expand_abbreviations(md)
+        md = protect_tables(md)
+        md, tables_annotated = inject_table_context(md)
+        md, tables_linearized = linearize_tables(md)
+        md, headings_injected = propagate_headings(md)
+        md, has_bibliography = detect_bibliography(md)
+        md, key_data_stats = extract_key_data(md)
+        md, chunk_markers = insert_chunk_markers(md)
+    else:
+        md = protect_tables(md)
 
-    md, chunk_markers = insert_chunk_markers(md)
     clean_stats["tables_annotated"] = tables_annotated
     clean_stats["tables_linearized"] = tables_linearized
     clean_stats["headings_injected"] = headings_injected
@@ -1188,6 +1345,7 @@ def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
     clean_stats["key_data_points"] = key_data_stats.get("key_data_points", 0)
     clean_stats["identifiers_detected"] = key_data_stats.get("identifiers_detected", 0)
     clean_stats["has_bibliography"] = has_bibliography
+    clean_stats["abbrevs_expanded"] = abbrevs_expanded
 
     # --- Basic metadata from mammoth messages ---
     dois = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', md)))
@@ -1433,12 +1591,7 @@ if "cache" not in st.session_state:
 
 
 # ── Top bar ────────────────────────────────────────────────────────────────────
-_tess_status = (
-    "<span style='color:#00cc88;'>&#9679;</span> TESSERACT OCR"
-    if TESSERACT else
-    "<span style='color:#5a7080;'>&#9675;</span> SEM OCR"
-)
-st.markdown(f"""
+st.markdown("""
 <div class="topbar">
     <div class="topbar-left">
         <div class="topbar-bar"></div>
@@ -1450,7 +1603,6 @@ st.markdown(f"""
     <div class="topbar-meta">
         WP6 &ndash; Gestao de Informacao Geocientifica<br>
         Maputo &middot; Abril 2026<br>
-        {_tess_status}<br>
         <span style="color:#5a7080; font-size:0.5rem;">MIT License</span>
     </div>
 </div>
@@ -1466,12 +1618,6 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-_scan_note = (
-    "OCR automatico activo (Tesseract)."
-    if TESSERACT else
-    "Instalar Tesseract para OCR de scans."
-)
-
 col_up, col_info = st.columns([3, 1])
 with col_up:
     uploaded = st.file_uploader(
@@ -1480,12 +1626,34 @@ with col_up:
         accept_multiple_files=True,
     )
 with col_info:
+    rag_mode = st.checkbox(
+        "RAG (small LLM)",
+        value=True,
+        help="Optimizado para modelos pequenos (phi4-mini, llama 3.2 3B). "
+             "Formato compacto, chunks de 300 tokens, abreviaturas expandidas, "
+             "contexto de entidade. Desactivar para Markdown limpo.",
+    )
+    ocr_mode = st.checkbox(
+        "OCR (scans)",
+        value=bool(TESSERACT),
+        disabled=not TESSERACT,
+        help="Extrair texto de paginas digitalizadas via Tesseract OCR. "
+             "Requer Tesseract instalado no sistema."
+             + ("" if TESSERACT else " (Tesseract nao encontrado)"),
+    )
+    _rag_label = (
+        "<span style='color:#00cc88;'>&#9679;</span> RAG ACTIVO"
+        if rag_mode else
+        "<span style='color:#5a7080;'>&#9675;</span> MARKDOWN LIMPO"
+    )
+    _ocr_label = (
+        "<span style='color:#00cc88;'>&#9679;</span> OCR ACTIVO"
+        if ocr_mode and TESSERACT else
+        "<span style='color:#5a7080;'>&#9675;</span> SEM OCR"
+    )
     st.markdown(f"""
-<div style="padding:0.75rem 0.5rem; font-size:0.62rem; color:#5a7080; line-height:1.8;">
-    <b style="color:#00e5cc;">OPTIMIZADO PARA RAG</b><br>
-    Tabelas linearizadas em texto natural.<br>
-    Seccoes propagadas para contexto.<br>
-    {_scan_note}
+<div style="padding:0.3rem 0; font-size:0.58rem; color:#5a7080; line-height:2.2; letter-spacing:1px;">
+    {_rag_label}<br>{_ocr_label}
 </div>
 """, unsafe_allow_html=True)
 
@@ -1515,21 +1683,27 @@ if not uploaded:
 
 
 # ── Convert new files ──────────────────────────────────────────────────────────
-def _cache_key(name: str, size: int, strategy: str) -> str:
-    return f"{name}|{size}|{strategy}"
+def _cache_key(name: str, size: int, strategy: str,
+               rag: bool = True, ocr: bool = True) -> str:
+    return f"{name}|{size}|{strategy}|{'r' if rag else 'n'}|{'o' if ocr else 'x'}"
 
-new = [f for f in uploaded if _cache_key(f.name, f.size, table_strategy) not in st.session_state.cache]
+new = [f for f in uploaded
+       if _cache_key(f.name, f.size, table_strategy, rag_mode, ocr_mode)
+       not in st.session_state.cache]
 if new:
     bar = st.progress(0, text="A converter...")
     for i, f in enumerate(new):
         bar.progress(i / len(new), text=f"A converter: {f.name}")
-        ckey = _cache_key(f.name, f.size, table_strategy)
+        ckey = _cache_key(f.name, f.size, table_strategy, rag_mode, ocr_mode)
         try:
             raw = f.read()
             if f.name.lower().endswith(".docx"):
-                md, clean_stats, metadata = convert_docx(raw)
+                md, clean_stats, metadata = convert_docx(raw, rag=rag_mode)
             else:
-                md, clean_stats, metadata = convert_pdf(raw, table_strategy=table_strategy)
+                md, clean_stats, metadata = convert_pdf(
+                    raw, table_strategy=table_strategy,
+                    rag=rag_mode, ocr=ocr_mode,
+                )
             st.session_state.cache[ckey] = {
                 "stem": pathlib.Path(f.name).stem, "md": md,
                 "qc": quality_check(md), "clean": clean_stats,
@@ -1544,7 +1718,8 @@ if new:
     time.sleep(0.35)
     bar.empty()
 
-_active_keys = {_cache_key(f.name, f.size, table_strategy) for f in uploaded}
+_active_keys = {_cache_key(f.name, f.size, table_strategy, rag_mode, ocr_mode)
+                for f in uploaded}
 active = {k: v for k, v in st.session_state.cache.items() if k in _active_keys}
 
 # Prune stale cache entries
@@ -1669,6 +1844,10 @@ for fname, r in active.items():
             if clean_info:
                 clean_info += " &middot; "
             clean_info += f"{cs['hyphens_fixed']} hifenizacoes reparadas"
+        if cs.get("abbrevs_expanded", 0) > 0:
+            if clean_info:
+                clean_info += " &middot; "
+            clean_info += f"{cs['abbrevs_expanded']} abreviaturas expandidas"
         if cs.get("has_bibliography"):
             if clean_info:
                 clean_info += " &middot; "
@@ -1753,6 +1932,10 @@ for fname, r in active.items():
             st.caption(f"... mais {len(r['md'])-3000:,} caracteres (incluidos no ficheiro descarregado)")
 
     # ── Chunk preview ──────────────────────────────────────────────────────────
+    if not rag_mode:
+        st.markdown("<div class='gap'></div>", unsafe_allow_html=True)
+        continue
+
     chunks = chunk_document(r["md"])
     n_warn_chunks = sum(1 for c in chunks if c["warnings"])
     n_with_ctx = sum(1 for c in chunks if "[Section:" in c["text"])
@@ -1775,8 +1958,8 @@ for fname, r in active.items():
 
         st.markdown("""
 <div style="padding:0.4rem 2rem; font-size:0.68rem; color:#5a7080; letter-spacing:1px; border-bottom:1px solid #1e2d3d;">
-    DICA MODELO 3B: No AnythingLLM, usar <b style="color:#f0a500;">500 tokens por bloco</b> e
-    <b style="color:#f0a500;">100 de sobreposicao</b> para modelos pequenos (phi4-mini, llama 3.2 3B).
+    DICA MODELO 3B: No AnythingLLM, usar <b style="color:#f0a500;">300 tokens por bloco</b> e
+    <b style="color:#f0a500;">75 de sobreposicao</b> para modelos pequenos (phi4-mini, llama 3.2 3B).
     Blocos menores = respostas mais focadas e rapidas.<br>
     SEPARADOR: Este ficheiro contem marcadores <b style="color:#00e5cc;">---</b> nos pontos de corte optimos.
     No AnythingLLM, configurar o separador de blocos para <b style="color:#00e5cc;">---</b> para resultados ideais.
