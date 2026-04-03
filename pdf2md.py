@@ -286,8 +286,8 @@ def _find_tesseract() -> dict | None:
     for path in candidates:
         if os.path.isfile(path):
             tessdata = os.path.join(os.path.dirname(path), "tessdata")
-            if os.path.isdir(tessdata):
-                os.environ["TESSDATA_PREFIX"] = tessdata
+            # Don't set TESSDATA_PREFIX here -- pymupdf4llm would auto-enable
+            # OCR for all pages. We set it only when the user enables OCR.
             return {"path": path, "tessdata": tessdata}
     return None
 
@@ -1368,6 +1368,9 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict",
         ocr_pages = 0
         total_pages = 0
         if ocr and TESSERACT:
+            # Enable Tesseract only for this pass
+            if TESSERACT.get("tessdata") and os.path.isdir(TESSERACT["tessdata"]):
+                os.environ["TESSDATA_PREFIX"] = TESSERACT["tessdata"]
             doc = fitz.open(tmp_path)
             total_pages = len(doc)
             ocr_sections = []
