@@ -1793,13 +1793,7 @@ with col_up:
         accept_multiple_files=True,
     )
 with col_info:
-    rag_mode = st.checkbox(
-        "RAG (small LLM)",
-        value=True,
-        help="Optimizado para modelos pequenos (phi4-mini, llama 3.2 3B). "
-             "Formato compacto, chunks de 300 tokens, abreviaturas expandidas, "
-             "contexto de entidade. Desactivar para Markdown limpo.",
-    )
+    rag_mode = True  # RAG optimizations always active
     ocr_mode = st.checkbox(
         "OCR (scans)",
         value=bool(TESSERACT),
@@ -1808,19 +1802,17 @@ with col_info:
              "Requer Tesseract instalado no sistema."
              + ("" if TESSERACT else " (Tesseract nao encontrado)"),
     )
-    _rag_label = (
-        "<span style='color:#00cc88;'>&#9679;</span> RAG ACTIVO"
-        if rag_mode else
-        "<span style='color:#5a7080;'>&#9675;</span> MARKDOWN LIMPO"
-    )
     _ocr_label = (
         "<span style='color:#00cc88;'>&#9679;</span> OCR ACTIVO"
         if ocr_mode and TESSERACT else
         "<span style='color:#5a7080;'>&#9675;</span> SEM OCR"
     )
     st.markdown(f"""
-<div style="padding:0.3rem 0; font-size:0.58rem; color:#5a7080; line-height:2.2; letter-spacing:1px;">
-    {_rag_label}<br>{_ocr_label}
+<div style="padding:0.75rem 0.5rem; font-size:0.62rem; color:#5a7080; line-height:1.8;">
+    <b style="color:#00e5cc;">OPTIMIZADO PARA RAG</b><br>
+    Tabelas linearizadas em texto natural.<br>
+    Seccoes propagadas para contexto.<br>
+    {_ocr_label}
 </div>
 """, unsafe_allow_html=True)
 
@@ -1990,7 +1982,7 @@ for fname, r in active.items():
         if cs.get("tables_linearized", 0) > 0:
             if clean_info:
                 clean_info += " &middot; "
-            clean_info += f"{cs['tables_linearized']} tabelas linearizadas para RAG"
+            clean_info += f"{cs['tables_linearized']} tabelas linearizadas"
         if cs.get("headings_injected", 0) > 0:
             if clean_info:
                 clean_info += " &middot; "
@@ -2107,10 +2099,6 @@ for fname, r in active.items():
             st.caption(f"... mais {len(r['md'])-3000:,} caracteres (incluidos no ficheiro descarregado)")
 
     # ── Chunk preview ──────────────────────────────────────────────────────────
-    if not rag_mode:
-        st.markdown("<div class='gap'></div>", unsafe_allow_html=True)
-        continue
-
     chunks = chunk_document(r["md"])
     n_warn_chunks = sum(1 for c in chunks if c["warnings"])
     n_with_ctx = sum(1 for c in chunks if "[Section:" in c["text"])
@@ -2133,8 +2121,8 @@ for fname, r in active.items():
 
         st.markdown("""
 <div style="padding:0.4rem 2rem; font-size:0.68rem; color:#5a7080; letter-spacing:1px; border-bottom:1px solid #1e2d3d;">
-    DICA MODELO 3B: No AnythingLLM, usar <b style="color:#f0a500;">300 tokens por bloco</b> e
-    <b style="color:#f0a500;">75 de sobreposicao</b> para modelos pequenos (phi4-mini, llama 3.2 3B).
+    DICA: No AnythingLLM, usar <b style="color:#f0a500;">300 tokens por bloco</b> e
+    <b style="color:#f0a500;">75 de sobreposicao</b>.
     Blocos menores = respostas mais focadas e rapidas.<br>
     SEPARADOR: Este ficheiro contem marcadores <b style="color:#00e5cc;">---</b> nos pontos de corte optimos.
     No AnythingLLM, configurar o separador de blocos para <b style="color:#00e5cc;">---</b> para resultados ideais.
