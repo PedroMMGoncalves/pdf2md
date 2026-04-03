@@ -7,6 +7,8 @@ USAGE:  python pdf2md.py   (or double-click START.bat on Windows)
 
 First run installs its own dependencies. Requires Python 3.9+, nothing else.
 To share: copy this single .py file. Nothing else needed.
+
+License: MIT -- see https://github.com/PedroMMGoncalves/pdf2md
 """
 
 # ── Bootstrap ──────────────────────────────────────────────────────────────────
@@ -28,17 +30,25 @@ def _ensure_deps():
         for p in missing:
             print(f"  -> {p}")
         subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", *missing, "--quiet"],
+            [sys.executable, "-m", "pip", "install", *missing,
+             "--quiet", "--no-warn-script-location", "--disable-pip-version-check"],
             stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         print("[pdf2md] Ready.\n")
 
 def _in_streamlit():
+    import logging, warnings
+    _prev = logging.root.manager.disable
+    logging.disable(logging.WARNING)
+    warnings.filterwarnings("ignore")
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
-        return get_script_run_ctx() is not None
+        result = get_script_run_ctx() is not None
     except Exception:
-        return False
+        result = False
+    logging.disable(_prev)
+    return result
 
 if __name__ == "__main__" and not _in_streamlit():
     _ensure_deps()
@@ -364,6 +374,181 @@ def detect_bibliography(md: str) -> tuple[str, bool]:
     return md, True
 
 
+def extract_key_data(md: str) -> tuple[str, dict]:
+    """
+    Extract key data points from prose paragraphs for RAG retrieval.
+
+    Scans the document for paragraphs containing both a recurring identifier
+    (auto-detected) and a numeric measurement with units. Extracts relevant
+    sentences and appends them as a dense [Key Data] section.
+
+    Fully agnostic — works for any scientific document by auto-discovering
+    entity naming patterns (e.g., "Core 2", "C-1", "Station GR-12").
+
+    Returns (modified_md, stats_dict).
+    """
+    from collections import Counter
+
+    # ── Step 1: Auto-detect document identifiers ──
+
+    # Tier A: short alphanumeric IDs (C-1, BH-15, GR-12, S-130)
+    SHORT_ID_RE = re.compile(r'\b([A-Z]{1,5}[-_]?\d{1,5}[a-z]?)\b')
+    all_short = SHORT_ID_RE.findall(md)
+    # Group by letter prefix, keep prefixes with 3+ distinct suffixes
+    prefix_groups = {}
+    for sid in all_short:
+        prefix = re.match(r'^([A-Z]+)', sid)
+        if prefix:
+            prefix_groups.setdefault(prefix.group(1), set()).add(sid)
+    short_ids = set()
+    for prefix, ids in prefix_groups.items():
+        if len(ids) >= 3:
+            short_ids |= ids
+
+    # Tier B: expanded forms — "Core 2", "Station GR-12", etc.
+    # Auto-detect: find capitalized words that precede numbers 3+ times
+    EXPANDED_RE = re.compile(r'\b([A-Z][a-z]{2,})\s+(\d+[a-z]?)\b')
+    expanded_matches = EXPANDED_RE.findall(md)
+    prefix_word_counts = Counter(word for word, _ in expanded_matches)
+    entity_prefixes = {word for word, cnt in prefix_word_counts.items() if cnt >= 3}
+    # Also detect "Core C-1" style (word + short ID)
+    EXPANDED_ID_RE = re.compile(
+        r'\b([A-Z][a-z]{2,})\s+([A-Z]{1,5}[-_]?\d{1,5}[a-z]?)\b'
+    )
+    for word, sid in EXPANDED_ID_RE.findall(md):
+        if sid in short_ids:
+            entity_prefixes.add(word)
+
+    # Build combined ID pattern for paragraph scanning
+    all_ids = short_ids.copy()
+    # Add expanded forms as matchable IDs
+    expanded_id_set = set()
+    for word in entity_prefixes:
+        for match in re.finditer(
+            rf'\b{re.escape(word)}\s+(\d+[a-z]?)\b', md, re.IGNORECASE
+        ):
+            expanded_id_set.add(f"{word} {match.group(1)}")
+        for match in re.finditer(
+            rf'\b{re.escape(word)}\s+([A-Z]{{1,5}}[-_]?\d{{1,5}}[a-z]?)\b', md
+        ):
+            expanded_id_set.add(f"{word} {match.group(1)}")
+
+    if not all_ids and not expanded_id_set:
+        return md, {"key_data_points": 0, "identifiers_detected": 0}
+
+    # ── Step 2: Measurement pattern ──
+    MEAS_RE = re.compile(
+        r'\b\d+\.?\d*\s*'
+        r'(?:m\b|km\b|cm\b|mm\b|°C|°F|‰|%|kg\b|g\b|mg\b|'
+        r'ml\b|mL\b|L\b|yr\b|years?\b|Ma\b|ka\b|BP\b|'
+        r'mS/cm|ppm\b|ppb\b|tons?\b|metres?\b|meters?\b|'
+        r'm/yr|mm/yr|cm/yr)',
+        re.IGNORECASE
+    )
+
+    # ── Step 3: Paragraph-level detection, sentence-level extraction ──
+    SENT_SPLIT = re.compile(r'(?<=[.!?])\s+(?=[A-Z])')
+    SKIP_STARTS = ('|', '#', '[Table', '[Section', '[Key', '[Document', '---', '**Figure', '**Table')
+    LINEARIZED_RE = re.compile(r'^(?:The\s+)?\w[\w\s\[\]°/%-]*(?:\s+is\s+|\s+of\s+).+\.\s*$')
+
+    # Track current section heading
+    heading_re = re.compile(r'^#{1,4}\s+(.+)')
+    current_section = ""
+    paragraphs = []  # (text, section)
+
+    # Split into paragraphs and tag with section
+    for block in re.split(r'\n\n+', md):
+        block = block.strip()
+        if not block:
+            continue
+        # Update section tracking
+        hm = heading_re.match(block)
+        if hm:
+            current_section = hm.group(1).replace("**", "").replace("_", "").strip()
+            continue
+        paragraphs.append((block, current_section))
+
+    key_entries = []
+    seen = set()
+
+    for para, section in paragraphs:
+        # Skip non-prose
+        if any(para.startswith(s) for s in SKIP_STARTS):
+            continue
+        # Skip linearized table output
+        if len(para) < 200 and LINEARIZED_RE.match(para):
+            continue
+        # Skip very short or very long paragraphs
+        if len(para) < 40 or len(para) > 3000:
+            continue
+
+        # Check for identifiers
+        has_short_id = any(sid in para for sid in all_ids)
+        has_expanded_id = any(eid.lower() in para.lower() for eid in expanded_id_set)
+        has_id = has_short_id or has_expanded_id
+
+        # Check for measurements
+        has_meas = bool(MEAS_RE.search(para))
+
+        if not (has_id and has_meas):
+            continue
+
+        # Split into sentences, extract only relevant ones
+        sentences = SENT_SPLIT.split(para)
+        relevant = []
+        for sent in sentences:
+            sent = sent.strip()
+            if not sent:
+                continue
+            sent_has_id = (
+                any(sid in sent for sid in all_ids)
+                or any(eid.lower() in sent.lower() for eid in expanded_id_set)
+            )
+            sent_has_meas = bool(MEAS_RE.search(sent))
+            if sent_has_id or sent_has_meas:
+                relevant.append(sent)
+
+        if not relevant:
+            continue
+
+        # Join and truncate
+        entry = " ".join(relevant)
+        if len(entry) > 300:
+            entry = entry[:297] + "..."
+
+        # Deduplicate by first 80 chars
+        key = entry[:80]
+        if key in seen:
+            continue
+        seen.add(key)
+
+        section_tag = f"({section})" if section else ""
+        key_entries.append(f"- {entry} {section_tag}".strip())
+
+        if len(key_entries) >= 25:
+            break
+
+    if not key_entries:
+        return md, {
+            "key_data_points": 0,
+            "identifiers_detected": len(all_ids) + len(expanded_id_set),
+        }
+
+    # ── Step 4: Build and insert Key Data section ──
+    key_data_block = "\n\n[Key Data]\n" + "\n".join(key_entries) + "\n"
+
+    bib_marker = "<!-- bibliography-start -->"
+    if bib_marker in md:
+        md = md.replace(bib_marker, key_data_block + "\n" + bib_marker)
+    else:
+        md += key_data_block
+
+    return md, {
+        "key_data_points": len(key_entries),
+        "identifiers_detected": len(all_ids) + len(expanded_id_set),
+    }
+
+
 def clean_markdown(md: str) -> tuple[str, dict]:
     """
     Remove noise from PDF-to-Markdown conversion that has no semantic value
@@ -412,17 +597,17 @@ def clean_markdown(md: str) -> tuple[str, dict]:
             kept.append(line)
     lines = kept
 
-    # -- Pass 2: detect repeated short headers (line with <6 words appearing >3x) --
+    # -- Pass 2: detect repeated short lines (running headers from PDF pages) --
     from collections import Counter
     short_lines = [l.strip() for l in lines
                    if l.strip()
-                   and len(l.split()) < 6
+                   and len(l.split()) <= 8
                    and not l.strip().startswith("|")
                    and not l.strip().startswith("#")
                    and not re.match(r'\*\*Table\s+\d+', l.strip())
                    and not re.search(r'\b-?\d{1,3}\.\d{3,}\b|\b\d{1,3}[°]\s*\d{1,2}[\'′]', l)]
     counts = Counter(short_lines)
-    repeated = {text for text, cnt in counts.items() if cnt > 3}
+    repeated = {text for text, cnt in counts.items() if cnt > 2}
 
     headers_removed = 0
     kept = []
@@ -497,13 +682,12 @@ def linearize_tables(md: str) -> tuple[str, int]:
     Convert Markdown tables into natural-language text for RAG retrieval.
 
     Three-tier strategy based on table classification:
-    - SUMMARY tables (<10 data rows): full entity-centric linearization
-      in natural language for maximum embedding similarity
+    - SUMMARY tables (<10 data rows): NL text only (no raw table,
+      no comparison paragraphs) for dense, non-redundant chunks
     - DESCRIPTIVE tables (10-30 rows): short NL summary of column headers
-      and row count only, to avoid flooding the vector database
-    - LARGE tables (>30 rows) and TOC tables: skipped entirely
+      and row count only, plus the original table
+    - LARGE tables (>30 rows) and TOC tables: kept as-is
 
-    The original table is always preserved; linearized text is prepended.
     Returns (modified_md, tables_linearized).
     """
     PIPE_RE = re.compile(r'^\s*\|')
@@ -528,6 +712,8 @@ def linearize_tables(md: str) -> tuple[str, int]:
                 table_lines.append(lines[i])
                 i += 1
 
+            skip_original = False
+
             # Parse table: need at least header + separator + 1 data row
             if len(table_lines) >= 3 and SEP_RE.match(table_lines[1]):
                 raw_headers = [c.strip() for c in table_lines[0].split('|')]
@@ -549,15 +735,30 @@ def linearize_tables(md: str) -> tuple[str, int]:
                 n_rows = len(data_rows)
                 first_header_empty = headers[0].strip() == '' if headers else False
 
-                # Skip TOC tables (>30% ellipsis)
+                # Skip TOC tables (>30% ellipsis) — drop entirely
                 all_cells = [c for row in data_rows for c in row]
                 ellipsis_count = sum(1 for c in all_cells if '\u2026' in c or '...' in c)
                 is_toc = all_cells and ellipsis_count > len(all_cells) * 0.3
+                if is_toc:
+                    skip_original = True
 
-                if not is_toc and n_rows >= 1 and len(headers) >= 2:
+                # Skip tables with spanning/merged headers (>50% empty header cells)
+                non_empty_headers = sum(1 for h in headers if h.strip())
+                is_spanning = len(headers) >= 2 and non_empty_headers < len(headers) * 0.5
+
+                # Skip tables where headers look like data (mostly numeric values)
+                # This catches page-split table fragments where a data row became the header
+                NUM_RE = re.compile(r'^[\d.,\-+°\'"\s]+$')
+                numeric_headers = sum(1 for h in headers if h.strip() and NUM_RE.match(h.strip()))
+                is_data_as_header = (non_empty_headers >= 2
+                                     and numeric_headers > non_empty_headers * 0.5)
+
+                if (not is_toc and not is_spanning and not is_data_as_header
+                        and n_rows >= 1 and len(headers) >= 2):
 
                     if n_rows <= SUMMARY_MAX:
-                        # === SUMMARY TABLE: full linearization ===
+                        # === SUMMARY TABLE: NL linearization only ===
+                        skip_original = True
                         if first_header_empty and len(headers) > 2:
                             # Transposed: entity-centric (one paragraph per column)
                             entity_names = headers[1:]
@@ -583,24 +784,6 @@ def linearize_tables(md: str) -> tuple[str, int]:
                                 if sentences:
                                     result.append("")
                                     result.append(" ".join(sentences))
-                                    result.append("")
-                            # Add comparison paragraphs (one per property)
-                            for ri, row in enumerate(data_rows):
-                                if not row or not row_labels[ri]:
-                                    continue
-                                pairs = []
-                                for ei, entity in enumerate(entity_names):
-                                    vi = ei + 1
-                                    if vi < len(row):
-                                        val = BOLD_RE.sub(r'\1', row[vi]).strip()
-                                        if val not in SKIP_VALUES:
-                                            pairs.append(f"{entity}={val}")
-                                if len(pairs) > 1:
-                                    result.append("")
-                                    result.append(
-                                        f"Comparison of {row_labels[ri].rstrip('.')}: "
-                                        f"{', '.join(pairs)}."
-                                    )
                                     result.append("")
                         else:
                             # Standard: row-centric (one paragraph per row)
@@ -655,9 +838,10 @@ def linearize_tables(md: str) -> tuple[str, int]:
                         result.append("")
                         tables_linearized += 1
 
-            # Append original table lines
-            for tl in table_lines:
-                result.append(tl)
+            # Append original table lines (skip in RAG mode for linearized summary tables)
+            if not skip_original:
+                for tl in table_lines:
+                    result.append(tl)
             continue
 
         result.append(line)
@@ -668,22 +852,26 @@ def linearize_tables(md: str) -> tuple[str, int]:
 
 def propagate_headings(md: str) -> tuple[str, int]:
     """
-    Injects section-context HTML comments at regular intervals in long sections
+    Injects section-context markers at regular intervals in long sections
     so that every chunk produced by ANY chunker carries its heading identity.
 
     A 3B model receiving a chunk like:
         "The drilling reached 12.5m depth..."
     has no idea which borehole this refers to. After propagation:
-        "[Section: 3. Field methods > 3.2 Borehole C-1]
+        "[Section: 3. Field methods > 3.2 Borehole C-1 | C-2, 65 m, salinity]
          The drilling reached 12.5m depth..."
 
-    The bracketed text is visible to both the embedder and the LLM,
-    dramatically improving retrieval + comprehension.
+    Breadcrumbs are enriched with keywords from upcoming text to improve
+    lexical matching by small embedding models.
 
     Returns (modified_md, injections_count).
     """
     lines = md.splitlines()
     heading_re = re.compile(r'^(#{1,4})\s+(.+)')
+    KW_ID_RE = re.compile(r'\b([A-Z]{1,5}[-_]?\d{1,5}[a-z]?)\b')
+    KW_MEAS_RE = re.compile(
+        r'\b(\d+\.?\d*\s*(?:m|km|cm|mm|°C|‰|%)\b)', re.IGNORECASE
+    )
 
     result = []
     headings = {}          # level -> heading text
@@ -691,11 +879,45 @@ def propagate_headings(md: str) -> tuple[str, int]:
     injections = 0
     INTERVAL = 2000        # ~500 tokens between reminders
 
-    for line in lines:
+    def _clean_heading(text: str) -> str:
+        """Strip bold/italic markdown from heading text for cleaner breadcrumbs."""
+        return text.replace("**", "").replace("__", "").replace("_", "").strip()
+
+    def _extract_keywords(start_idx: int) -> list[str]:
+        """Extract keywords from upcoming ~500 chars of non-table text."""
+        keywords = []
+        chars = 0
+        text_ahead = []
+        for j in range(start_idx, min(start_idx + 30, len(lines))):
+            ln = lines[j].strip()
+            if ln.startswith("|") or ln.startswith("#"):
+                continue
+            text_ahead.append(ln)
+            chars += len(ln)
+            if chars > 500:
+                break
+        ahead = " ".join(text_ahead)
+        if not ahead:
+            return []
+
+        # Identifiers only (C-1, BH-15, etc.)
+        ids = list(dict.fromkeys(KW_ID_RE.findall(ahead)))
+        if not ids:
+            return []  # No identifiers = no keywords (measurements alone are noise)
+        keywords.extend(ids[:4])
+
+        # Measurements with units (max 2, only if identifiers present)
+        meas = list(dict.fromkeys(KW_MEAS_RE.findall(ahead)))
+        keywords.extend(meas[:2])
+
+        return list(dict.fromkeys(keywords))[:6]
+
+    for i, line in enumerate(lines):
         m = heading_re.match(line)
         if m:
             level = len(m.group(1))
-            headings[level] = m.group(2).strip()
+            heading_text = _clean_heading(m.group(2).strip())
+            headings[level] = heading_text
             # Clear deeper levels when a higher heading appears
             for k in list(headings):
                 if k > level:
@@ -713,6 +935,10 @@ def propagate_headings(md: str) -> tuple[str, int]:
             breadcrumb = " > ".join(
                 headings[k] for k in sorted(headings)
             )
+            # Enrich with keywords from upcoming text
+            keywords = _extract_keywords(i + 1)
+            if len(keywords) >= 2:
+                breadcrumb += " | " + ", ".join(keywords)
             result.append(line)
             result.append(f"[Section: {breadcrumb}]")
             chars_since = 0
@@ -899,8 +1125,11 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     md, tables_linearized = linearize_tables(md)
     md, headings_injected = propagate_headings(md)
 
-    # --- Bibliography detection ---
+    # --- Bibliography detection (before key data so marker exists) ---
     md, has_bibliography = detect_bibliography(md)
+
+    # --- Key data extraction ---
+    md, key_data_stats = extract_key_data(md)
 
     md, chunk_markers = insert_chunk_markers(md)
     clean_stats["tables_annotated"] = tables_annotated
@@ -911,7 +1140,17 @@ def convert_pdf(pdf_bytes: bytes, table_strategy: str = "lines_strict") -> tuple
     clean_stats["total_pages"] = total_pages
     clean_stats["hyphens_fixed"] = hyphens_fixed
     clean_stats["has_bibliography"] = has_bibliography
+    clean_stats["key_data_points"] = key_data_stats.get("key_data_points", 0)
+    clean_stats["identifiers_detected"] = key_data_stats.get("identifiers_detected", 0)
     clean_stats["dois"] = list(set(re.findall(r'10\.\d{4,}/[^\s,;>\]]+', md)))
+
+    # --- Document metadata header ---
+    title = metadata.get("title") or metadata.get("title_heuristic", "")
+    author = metadata.get("author", "")
+    parts = [p for p in [title, author] if p]
+    if parts:
+        md = f"[Document: {' | '.join(parts)}]\n\n" + md
+
     return md, clean_stats, metadata
 
 
@@ -932,8 +1171,11 @@ def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
     md, tables_linearized = linearize_tables(md)
     md, headings_injected = propagate_headings(md)
 
-    # --- Bibliography detection ---
+    # --- Bibliography detection (before key data so marker exists) ---
     md, has_bibliography = detect_bibliography(md)
+
+    # --- Key data extraction ---
+    md, key_data_stats = extract_key_data(md)
 
     md, chunk_markers = insert_chunk_markers(md)
     clean_stats["tables_annotated"] = tables_annotated
@@ -943,6 +1185,8 @@ def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
     clean_stats["ocr_pages"] = 0
     clean_stats["total_pages"] = 0
     clean_stats["hyphens_fixed"] = hyphens_fixed
+    clean_stats["key_data_points"] = key_data_stats.get("key_data_points", 0)
+    clean_stats["identifiers_detected"] = key_data_stats.get("identifiers_detected", 0)
     clean_stats["has_bibliography"] = has_bibliography
 
     # --- Basic metadata from mammoth messages ---
@@ -956,6 +1200,13 @@ def convert_docx(docx_bytes: bytes) -> tuple[str, dict, dict]:
     title_m = re.search(r'^#\s+(.+)', md, re.MULTILINE)
     if title_m:
         metadata["title_heuristic"] = title_m.group(1).strip()
+
+    # --- Document metadata header ---
+    title = metadata.get("title") or metadata.get("title_heuristic", "")
+    author = metadata.get("author", "")
+    parts = [p for p in [title, author] if p]
+    if parts:
+        md = f"[Document: {' | '.join(parts)}]\n\n" + md
 
     return md, clean_stats, metadata
 
@@ -1199,7 +1450,8 @@ st.markdown(f"""
     <div class="topbar-meta">
         WP6 &ndash; Gestao de Informacao Geocientifica<br>
         Maputo &middot; Abril 2026<br>
-        {_tess_status}
+        {_tess_status}<br>
+        <span style="color:#5a7080; font-size:0.5rem;">MIT License</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -1214,6 +1466,12 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+_scan_note = (
+    "OCR automatico activo (Tesseract)."
+    if TESSERACT else
+    "Instalar Tesseract para OCR de scans."
+)
+
 col_up, col_info = st.columns([3, 1])
 with col_up:
     uploaded = st.file_uploader(
@@ -1222,21 +1480,12 @@ with col_up:
         accept_multiple_files=True,
     )
 with col_info:
-    _scan_note = (
-        "PDFs digitalizados: OCR automatico (Tesseract)."
-        if TESSERACT else
-        "PDFs digitalizados: instalar Tesseract para OCR."
-    )
     st.markdown(f"""
-<div style="padding:0.75rem 0.5rem; font-size:0.72rem; color:#5a7080; line-height:1.9;">
-    <b style="color:#f0a500;">PORQUE CONVERTER</b><br>
-    PDFs em bruto produzem texto distorcido<br>
-    em LLMs locais. Este conversor extrai texto<br>
-    limpo + tabelas prontos para AnythingLLM.<br><br>
-    <b style="color:#ff4455;">LIMITACOES</b><br>
-    {_scan_note}<br>
-    Coordenadas em figuras nao sao detectadas.<br>
-    Verificar sempre o output antes dos exercicios.
+<div style="padding:0.75rem 0.5rem; font-size:0.62rem; color:#5a7080; line-height:1.8;">
+    <b style="color:#00e5cc;">OPTIMIZADO PARA RAG</b><br>
+    Tabelas linearizadas em texto natural.<br>
+    Seccoes propagadas para contexto.<br>
+    {_scan_note}
 </div>
 """, unsafe_allow_html=True)
 
@@ -1245,8 +1494,7 @@ _strategy_labels = {
     "lines":        "Flexivel (tabelas com ou sem bordas)",
     "text":         "Texto (tabelas sem bordas, baseado em alinhamento)",
 }
-_col_opt1, _col_opt2 = st.columns([1, 3])
-with _col_opt1:
+with st.expander("Opcoes avancadas", expanded=False):
     table_strategy = st.selectbox(
         "Estrategia de tabelas",
         options=list(_strategy_labels.keys()),
