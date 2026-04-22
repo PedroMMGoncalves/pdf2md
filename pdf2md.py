@@ -8,6 +8,9 @@ USAGE:  python pdf2md.py   (or double-click START.bat on Windows)
 First run installs its own dependencies. Requires Python 3.9+, nothing else.
 To share: copy this single .py file. Nothing else needed.
 
+For offline/air-gapped use, drop matching wheels into _dev/wheels/ alongside
+this file; see README for details.
+
 License: MIT -- see https://github.com/PedroMMGoncalves/pdf2md
 """
 
@@ -25,17 +28,51 @@ DEPS = {
 def _ensure_deps():
     missing = [pkg for mod, pkg in DEPS.items()
                if not importlib.util.find_spec(mod)]
-    if missing:
-        print("\n[pdf2md] First run -- installing dependencies...")
-        for p in missing:
-            print(f"  -> {p}")
-        subprocess.check_call(
+    if not missing:
+        return
+
+    print("\n[pdf2md] First run -- installing dependencies...")
+    for p in missing:
+        print(f"  -> {p}")
+
+    here   = os.path.dirname(os.path.abspath(__file__))
+    dev    = os.path.join(here, "_dev")
+    wheels = os.path.join(dev, "wheels")
+    common = ["--quiet", "--no-warn-script-location", "--disable-pip-version-check"]
+
+    my_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    dev_ok = False
+    if os.path.isdir(wheels):
+        try:
+            with open(os.path.join(dev, "MANIFEST.txt"), encoding="utf-8") as f:
+                kv = dict(ln.strip().split("=", 1) for ln in f if "=" in ln)
+            dev_ok = kv.get("python_tag") == my_tag and kv.get("platform") == "win_amd64"
+            if not dev_ok:
+                print(f"[pdf2md] _dev built for {kv.get('python_tag')}/{kv.get('platform')}, "
+                      f"running {my_tag}. Skipping offline install.")
+        except FileNotFoundError:
+            pass
+
+    if dev_ok:
+        print("[pdf2md] Installing from _dev/wheels (offline) ...")
+        proc = subprocess.run(
             [sys.executable, "-m", "pip", "install", *missing,
-             "--quiet", "--no-warn-script-location", "--disable-pip-version-check"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+             "--no-index", "--find-links", wheels, *common],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-        print("[pdf2md] Ready.\n")
+        if proc.returncode == 0:
+            print("[pdf2md] Ready (offline).\n")
+            return
+        tail = "\n".join(proc.stderr.strip().splitlines()[-5:])
+        print("[pdf2md] Offline install failed, falling back to PyPI.")
+        if tail:
+            print(f"[pdf2md] pip said:\n{tail}")
+
+    args = [sys.executable, "-m", "pip", "install", *missing, *common]
+    if os.path.isdir(wheels):
+        args += ["--find-links", wheels]
+    subprocess.check_call(args)
+    print("[pdf2md] Ready.\n")
 
 def _in_streamlit():
     import logging, warnings

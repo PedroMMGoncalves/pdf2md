@@ -54,6 +54,42 @@ A browser window opens at `localhost:8501`. Drag and drop PDF files to convert.
 - pymupdf4llm
 - pymupdf
 
+## Offline install (optional)
+
+For air-gapped or slow-network deployments, pdf2md detects local
+wheels in `_dev/wheels/` and — on Windows — a bundled Python under
+`_dev/python/`.
+
+### Wheels only
+
+Place pre-downloaded wheels in `_dev/wheels/` with a matching
+`_dev/MANIFEST.txt`:
+
+```
+python_tag=cp314
+platform=win_amd64
+```
+
+On first run, pdf2md installs from `_dev/wheels/` with no network,
+provided `python_tag` matches the running Python. Falls back to
+PyPI if the set is missing or doesn't match.
+
+To populate:
+
+```bash
+pip download -d _dev/wheels --only-binary=:all: \
+    streamlit pymupdf4llm pymupdf mammoth markdownify
+```
+
+### Embedded Python (Windows)
+
+Extract an [embeddable Python distribution][embed] into `_dev/python/`
+and uncomment `import site` in the resulting `python*._pth`.
+`START.bat` detects `_dev/python/python.exe` automatically and uses
+it instead of the system Python.
+
+[embed]: https://www.python.org/ftp/python/
+
 ## Context
 
 Developed for the PanAfGeo+ programme (WP6 -- Geoscientific Information Management), Maputo, April 2026.
